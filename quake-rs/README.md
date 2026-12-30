@@ -1,6 +1,11 @@
 # quake-rs
 
-The engine of [quake-rust](../README.md), as a Rust library. It holds the game's systems:
+This is the engine library in [ssoj13/quake-srp](../README.md), a fork of
+[terrapapagalli1516/quake-srp](https://github.com/terrapapagalli1516/quake-srp).
+The fork adds a [`no_std + alloc` build](#embedded-build), random access to
+PAKs and [incremental demo playback](#stream-a-recording).
+
+The library holds the game's systems:
 - id's file formats;
 - QuakeC;
 - the server;
@@ -12,8 +17,49 @@ The engine of [quake-rust](../README.md), as a Rust library. It holds the game's
 
 It is ported from id's GPLv2 WinQuake C source
 ([`id-Software/Quake`](https://github.com/id-Software/Quake)), one module per id file where
-that fits. It uses only the standard library, has `#![forbid(unsafe_code)]`, and ships a
-command-line tool, `quaketool`. A host supplies the rest; see [Not here](#not-here).
+that fits. It forbids `unsafe` code. The default `std` feature enables desktop file I/O
+and the command-line tool, `quaketool`. A host supplies the rest; see [Not here](#not-here).
+
+## Embedded build
+
+From `quake-rs/`, run these checks on your computer. The tests use the host
+test harness and generated data. Cross-compilation and flashing belong to
+the board project.
+
+```sh
+cargo check --locked --lib --no-default-features
+cargo test --locked --lib --no-default-features
+cargo test --locked --lib
+```
+
+In a firmware manifest, set `default-features = false` on `quake-rs`.
+The external ESP32-S3 host targets a board with 8 MiB of PSRAM and 16 MiB
+of flash. It supplies the allocator, frame clock, input and LCD output. The
+embedded engine renders on one thread. For an opaque BSP view,
+`Renderer::render_world_into` can reuse an indexed image without allocating
+a depth buffer.
+
+Use `Pak::from_bytes` for a small archive already in RAM. For a larger pack,
+pass a [`ReadAt`](crates/quake-storage/src/lib.rs) source to
+[`Pak::from_reader`](src/pak.rs). The engine reads the directory in 512-byte
+chunks, keeps the index in memory and loads entries when requested.
+
+### Stream a recording
+
+Supply your own pack with the recording, its BSP map, palette and associated
+resources. The [demo client](src/client/cl_demo.rs) exposes
+`quake_rs::client::cl_demo::StreamingDemo`.
+
+1. Call `StreamingDemo::open(pak, name, &mut sound)` with the recording's name
+   inside the pack, including the `.dem` extension.
+2. Call `frame(dt, menu_up, &vid)` with elapsed time in seconds. Present the
+   returned `ClientFrame` through your host.
+3. When `at_end()` returns true, drop the player before opening the next
+   recording to release the current map and its assets.
+
+Budget RAM for the raw `.dem` file and the loaded world. The decoder keeps
+up to 16 decoded messages at a time. In `no_std` builds, the client loads
+models and sprites on demand and releases unused ones.
 
 ## Using it
 
@@ -95,8 +141,8 @@ formats      pak, common, wad, bsp, mdl, spr           the search path and id's 
 
 State belongs to values: `Server`, `Walk` (a live game), `DemoPlay`, `Renderer`, `Mixer`
 and `Settings`. Two games or two tests never share it, and because the renderer's state is
-in `Renderer`, it can draw on several threads. What is still thread-local is small: a pool
-of spare frame buffers, the 2-D layer's scale flag, a hull cache and a trace counter in
+in `Renderer`, the `std` build can draw on several threads. Its thread-local data includes a pool
+of spare frame buffers, the 2-D layer's scale flag, a trace counter in
 `world`, and two test hooks (a benchmark timer and the 2-D oracle's harness).
 [CODE_PLAN.md](../CODE_PLAN.md) tracks them.
 
@@ -179,7 +225,9 @@ exist only in test builds.
 
 ## Design choices
 
-- **Only `std`.** It builds offline, and there is no dependency to update.
+- **Embedded dependencies.** The `no_std` build uses `hashbrown` for collections and
+  `num-traits` with `libm` for floating-point operations. Cache dependencies with
+  `cargo fetch --locked` before building offline.
 - **No `unsafe`.** id's C casts file buffers onto structs. Here every field goes through a
   bounds-checked reader, so a damaged file is an error, not undefined behaviour. The same
   rule holds in the browser build, which is why it is a WASI program with no exports of its

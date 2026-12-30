@@ -1,4 +1,44 @@
-# Quake - SRP (Slop Rust Port)
+# Quake SRP for embedded Rust
+
+[**ssoj13/quake-srp**](https://github.com/ssoj13/quake-srp) extends
+[terrapapagalli1516/quake-srp](https://github.com/terrapapagalli1516/quake-srp)
+with a `no_std + alloc` build of the Rust engine. The default `std` build
+keeps the desktop tools and browser host.
+
+## What this fork adds
+
+- [`quake-storage`](quake-rs/crates/quake-storage/src/lib.rs) lets the engine
+  read PAK entries by offset from flash or another storage device.
+- [`StreamingDemo`](quake-rs/src/client/cl_demo.rs) decodes a recording as it
+  plays. It keeps the raw recording and up to 16 decoded messages in memory.
+  Embedded playback loads models and sprites on demand.
+- The [software renderer](quake-rs/src/render/mod.rs) can draw an opaque BSP
+  view into a reusable indexed image without allocating a depth buffer.
+
+The ESP32-S3 host runs separately on a board with **8 MiB PSRAM and 16 MiB
+flash**. The board adapter supplies the allocator, timer, storage, input and
+LCD driver. This repository contains the engine and its host-side tests.
+The board firmware and game data live outside the repository.
+
+### Check the engine on your computer
+
+Run these commands from the repository root. The library tests use generated
+fixtures and need no game installation.
+
+```sh
+cargo test --manifest-path quake-rs/Cargo.toml --locked --lib
+cargo test --manifest-path quake-rs/Cargo.toml --locked --lib --no-default-features
+```
+
+See the [embedded build guide](quake-rs/README.md#embedded-build) for host
+integration. To play a level or recording, supply your own PAK files with
+the matching game resources. Keep private packs and firmware images that
+embed them out of version control.
+
+## Upstream project · Quake - SRP (Slop Rust Port)
+
+The browser demo, film, screenshots and Classic comparisons below describe
+the [upstream project](https://github.com/terrapapagalli1516/quake-srp).
 
 **Play it:** https://quake-srp.pages.dev (id's shareware episode, in the browser)
 
@@ -19,7 +59,8 @@ Both are stills from `quaketool shot`, so the slop crosshair isn't drawn. The sl
 which draws the preset's values: Screen size 110 (no inventory bar) and perspective every 8 pixels.
 
 quake-srp, the *slop rust port*, is id Software's *Quake* (1996) ported to Rust from the
-WinQuake C source, with only the standard library and no `unsafe` code. With every extra switched off it is id's game,
+WinQuake C source, with `#![forbid(unsafe_code)]`. The [engine](quake-rs/README.md#embedded-build)
+also builds for `no_std` hosts with an allocator. With every extra switched off it is id's game,
 checked against id's own C: every pixel of the 3-D view in every view tried, monsters awake
 among them, the sound mixer sample for sample, and in demo playback the camera, every entity
 and every dynamic light, frame by frame. What is known to differ still is a list
@@ -31,8 +72,8 @@ Code; the user set the rules, played it and reported what was wrong. Most of the
 as fleets of agents, each on its own git branch with a written brief, and a chair agent
 that merged a branch only after the full check passed. The reference is id's own C,
 compiled headless from the WinQuake source (the "oracle"), so a claim that the port
-matches id is a comparison that anyone can re-run. The user's rules, in order: zero
-dependencies, no `unsafe`, and Classic is id's game, proven for anything touched.
+matches id is a comparison that anyone can re-run. The original port used only the standard library, forbade
+`unsafe` and checked every change to Classic against id's game.
 [STATUS.md](STATUS.md) keeps the history, round by round.
 
 ## What it is
