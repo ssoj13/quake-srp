@@ -27,6 +27,7 @@ pub struct TextureBatch {
     pixels: usize,
     persp: PerspSpan,
     complete: bool,
+    next_share: u8,
 }
 
 /// Run the local callback once while another CPU renders the batch.
@@ -36,6 +37,13 @@ pub type TextureWorker = fn(TextureBatch, &mut dyn FnMut()) -> Option<TextureBat
 impl TextureBatch {
     pub fn pixel_count(&self) -> usize {
         self.pixels
+    }
+
+    /// Select the worker's share of the next view's rows, from roughly
+    /// half (128) to all (255, the default). The current batch is immutable
+    /// in extent. Returning it preserves the setting across frames.
+    pub fn set_next_share(&mut self, share: u8) {
+        self.next_share = share.max(128);
     }
 
     /// The host may service interrupts, sensors or other short tasks between
@@ -98,7 +106,7 @@ impl TextureBatch {
 }
 
 impl WorldDraw<'_> {
-    pub(in crate::render) fn batch(&self, spare: &mut Option<TextureBatch>) -> Option<TextureBatch> {
+    pub(in crate::render) fn batch(&self, spare: &mut Option<TextureBatch>) -> Option<(TextureBatch, usize)> {
         if self.surfs.len() > 65536 || self.w > 65535 || self.rows.len() > 65536 {
             return None;
         }
@@ -109,13 +117,17 @@ impl WorldDraw<'_> {
             pixels: 0,
             persp: self.persp,
             complete: false,
+            next_share: u8::MAX,
         });
         b.persp = self.persp;
         b.textures.extend(self.surfs.iter().map(|s| {
             let Paint::Cached { grads, block, job: None } = &s.as_ref()?.paint else { return None };
             Some(Texture { grads: *grads, pixels: block.block.clone(), w: block.bw, h: block.bh })
         }));
-        for (y, range) in self.rows.windows(2).enumerate() {
+        // Split between scanlines so neither core restarts interpolation
+        // halfway through a span. The last row offset is a sentinel.
+        let delegated_rows = (self.rows.len().saturating_sub(1) * usize::from(b.next_share) + 127) / 255;
+        for (y, range) in self.rows.windows(2).take(delegated_rows).enumerate() {
             for sp in &self.spans[range[0] as usize..range[1] as usize] {
                 if !b.textures.get(sp.surf as usize).is_some_and(Option::is_some) {
                     continue;
@@ -135,6 +147,6 @@ impl WorldDraw<'_> {
         if b.output.len() < b.pixels {
             b.output.resize(b.pixels, 0);
         }
-        spare.take()
+        spare.take().map(|batch| (batch, delegated_rows))
     }
 }

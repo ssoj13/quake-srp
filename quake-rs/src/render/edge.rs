@@ -2395,7 +2395,7 @@ impl WorldDraw<'_> {
         bakes: &Bakes,
         persp: super::raster::PerspSpan,
     ) -> u64 {
-        self.draw_spans(band, frame, bakes, persp, false)
+        self.draw_spans(band, frame, bakes, persp, 0)
     }
 
     pub(super) fn draw_spans(
@@ -2404,7 +2404,7 @@ impl WorldDraw<'_> {
         frame: &Frame,
         bakes: &Bakes,
         persp: super::raster::PerspSpan,
-        delegated: bool,
+        delegated_rows: usize,
     ) -> u64 {
         let w = self.w as i32;
         let scene = frame.scene;
@@ -2432,7 +2432,7 @@ impl WorldDraw<'_> {
                         let (tw, th) = (mt.width as usize, mt.height as usize);
                         span_turb(row, u, v, grads, &mt.pixels, tw, th, &frame.turb, phase, persp);
                     }
-                    Paint::Cached { job: None, .. } if delegated => {}
+                    Paint::Cached { job: None, .. } if v < delegated_rows => {}
                     Paint::Cached { grads, block, job } => {
                         let texels = job.map_or(&block.block[..], |job| bakes.block(job));
                         span_cached(row, u, v, grads, texels, block.bw, block.bh, persp);

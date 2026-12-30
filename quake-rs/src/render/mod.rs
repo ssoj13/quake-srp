@@ -1389,7 +1389,7 @@ impl Renderer {
                     && view.x + w <= stride
                     && (view.y + h) * stride <= rows.len()
             }) {
-                if let Some(batch) = world.batch(&mut self.texture_batch) {
+                if let Some((batch, delegated_rows)) = world.batch(&mut self.texture_batch) {
                     let bakes = surf::Bakes::new(jobs);
                     let pixels = &mut rows[view.y * stride..(view.y + h) * stride];
                     let mut entities = None;
@@ -1397,7 +1397,7 @@ impl Renderer {
                         if entities.is_none() {
                             entities = Some(Entities::prepare(&frame, &mut self.prof));
                             let mut band = band::Band::placed(w, pixels, stride, view.x, mine);
-                            world.draw_spans(&mut band, &frame, &bakes, world.persp(), true);
+                            world.draw_spans(&mut band, &frame, &bakes, world.persp(), delegated_rows);
                         }
                     });
                     let ok = entities.is_some()
@@ -2600,12 +2600,19 @@ mod tests {
         fn dispatch(mut batch: TextureBatch, local: &mut dyn FnMut()) -> Option<TextureBatch> {
             assert!(batch.pixel_count() >= 2048);
             let index = CALLS.fetch_add(1, Ordering::Relaxed);
-            if index == 2 {
+            if index == 0 {
+                // Apply the minimum share to the next batch only.
+                batch.set_next_share(0);
+            } else if index <= 2 {
+                // 128/255 of 120 rows rounds to 60. This tests a split
+                // both on success and when the worker loses its result.
+                assert!(batch.pixel_count() <= 160 * 60);
+            } else if index == 3 {
                 // The APP CPU did not accept the request.
                 return Some(batch);
             }
             local();
-            if index == 1 {
+            if index == 2 {
                 return None;
             }
             batch.render(|| {});
@@ -2620,11 +2627,11 @@ mod tests {
         let mut serial = Renderer::new();
         let mut dual = Renderer::new();
         dual.set_texture_worker(Some(dispatch));
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert_eq!(dual.render(&scene), serial.render(&scene));
             assert_eq!(dual.zbuf, serial.zbuf);
         }
-        assert!(CALLS.load(Ordering::Relaxed) >= 4);
+        assert!(CALLS.load(Ordering::Relaxed) >= 5);
     }
 
     #[test]

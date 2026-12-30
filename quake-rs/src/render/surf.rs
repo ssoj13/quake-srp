@@ -245,6 +245,9 @@ const WORLD_TEXELS: usize = 1024 * 1024 - EXTERNAL_TEXELS;
 #[derive(Default)]
 struct TexelBudget {
     resident: usize,
+    // Match the desktop scan: a pending slot holds an empty block, so it
+    // contributes one block but no bytes until baked.
+    blocks: usize,
     // One-shot brush models never compete with world cache entries.
     external: usize,
     // Includes queued world bakes and superseded surfaces
@@ -293,6 +296,7 @@ impl TexelBudget {
                 } else if e.pending.is_none() && Arc::strong_count(&e.block) == 1 {
                     self.charged -= e.block.len();
                     self.resident -= e.block.len();
+                    self.blocks -= 1;
                     *slot = None;
                 }
             }
@@ -657,6 +661,16 @@ impl SurfaceCaches {
     /// The bytes the lit-surface cache holds (every baked block of every face
     /// at every mip level), and the number of blocks.
     pub(super) fn usage(&self) -> (usize, usize) {
+        #[cfg(not(feature = "std"))]
+        {
+            (self.budget.resident, self.budget.blocks)
+        }
+        #[cfg(feature = "std")]
+        self.scanned_usage()
+    }
+
+    #[cfg(any(feature = "std", test))]
+    fn scanned_usage(&self) -> (usize, usize) {
         self.blocks.iter().flatten().flatten().fold((0, 0), |(bytes, n), e| (bytes + e.block.len(), n + 1))
     }
 
@@ -832,6 +846,7 @@ impl SurfaceCaches {
                 }
                 old
             } else {
+                self.budget.blocks += 1;
                 Box::new(entry)
             };
             *spot = Some(entry);
@@ -864,6 +879,10 @@ impl SurfaceCaches {
         for (slot, mip) in self.pending.drain(..) {
             if let Some(spot) = self.blocks.get_mut(slot).map(|spots| &mut spots[mip]) {
                 if spot.as_ref().is_some_and(|e| e.pending.is_some()) {
+                    #[cfg(not(feature = "std"))]
+                    {
+                        self.budget.blocks -= 1;
+                    }
                     *spot = None;
                 }
             }
@@ -1998,11 +2017,15 @@ mod tests {
             assert!(matches!(cache.surface(request(slot), &mut jobs, &mut prof), Surface::Block(..)));
         }
         assert_eq!(jobs.len(), 3, "a repeated face reuses the pending job");
+        assert_eq!(cache.usage(), cache.scanned_usage());
+        assert_eq!(cache.usage(), (0, 3));
         assert!(matches!(cache.surface(request(Some(3)), &mut jobs, &mut prof), Surface::PerPixel(Some(_))));
         assert!(matches!(cache.surface(request(None), &mut jobs, &mut prof), Surface::Block(..)));
         assert!(matches!(cache.surface(request(None), &mut jobs, &mut prof), Surface::PerPixel(Some(_))));
         assert_eq!(jobs.len(), 4);
+        assert_eq!(cache.usage(), cache.scanned_usage(), "external bakes have no slot");
         cache.baked(&Bakes::new(jobs).finish());
+        assert_eq!(cache.usage(), cache.scanned_usage());
         assert_eq!(cache.usage(), (3 * 512 * 512, 3));
 
         // A light change replaces just that block even at the hard limit.
@@ -2022,6 +2045,7 @@ mod tests {
         let next = cache.surface_now(request(Some(3)), &mut prof).unwrap();
         assert_eq!(cache.usage(), (3 * 512 * 512, 3));
         assert!(cache.blocks[0][0].is_some() && cache.blocks[1][0].is_none());
+        assert_eq!(cache.usage(), cache.scanned_usage(), "eviction and reuse");
         assert!(cache.surface_now(request(None), &mut prof).is_some());
         drop((pinned, next));
         assert!(cache.surface_now(request(None), &mut prof).is_some());
@@ -2029,7 +2053,30 @@ mod tests {
         assert!(cache.surface_now(request(Some(1)), &mut prof).is_some());
         assert_eq!(cache.usage(), (3 * 512 * 512, 3));
         cache.begin_map(0);
-        assert_eq!(cache.budget.resident, 0);
+        assert_eq!(cache.usage(), (0, 0));
+        assert_eq!(cache.usage(), cache.scanned_usage());
+
+        // Two requests replace one slot before the frame is committed.
+        // Count the slot once, both when baked and when the frame aborts.
+        cache.begin_map(1);
+        for commit in [true, false] {
+            cache.begin_frame();
+            let mut jobs = Vec::new();
+            for texture in [1, 2] {
+                let req = SurfaceRequest { texture, mip: 3, ..request(Some(0)) };
+                assert!(matches!(cache.surface(req, &mut jobs, &mut prof), Surface::Block(..)));
+                assert_eq!(cache.usage(), cache.scanned_usage());
+                assert_eq!(cache.usage(), (0, 1));
+            }
+            if commit {
+                cache.baked(&Bakes::new(jobs).finish());
+                assert_eq!(cache.usage(), (64 * 64, 1));
+            } else {
+                cache.begin_frame();
+                assert_eq!(cache.usage(), (0, 0));
+            }
+            assert_eq!(cache.usage(), cache.scanned_usage());
+        }
     }
 
     /// `D_CacheSurface` at a mip level: the block is `extents >> miplevel` a side,
