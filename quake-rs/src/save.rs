@@ -44,7 +44,9 @@
 //!   `PR_UglyValueString` writes them raw inside quotes and `COM_Parse`
 //!   truncates at the quote — same lossy behaviour as WinQuake).
 
-use std::rc::Rc;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+use alloc::rc::Rc;
 
 use crate::bsp::Bsp;
 use crate::error::{QError, Result};
@@ -507,7 +509,7 @@ impl Server {
     /// the save's own edict blocks, both of which must see the same ceiling
     /// a save written under the extra needs.
     pub fn load_savegame(
-        bsp: Bsp,
+        bsp: impl Into<Rc<Bsp>>,
         progs: Progs,
         pak: Option<crate::pak::Pak>,
         rand: &Rc<QRand>,

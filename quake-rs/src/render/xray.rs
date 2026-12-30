@@ -25,6 +25,8 @@
 use super::raster::PerspSpan;
 use crate::bsp::Bsp;
 use crate::math::{Vec3, dot, sub};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// What an x-ray renderer does beyond id's frame (see the module doc).
 /// [`Default`] does nothing.
@@ -311,7 +313,9 @@ pub(super) fn model_edges(bsp: &Bsp, model: usize, origin: Vec3, rotation: &[[f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{Camera, Image, NEUTRAL_LIGHTSTYLE_SCALES, PerspSpan, Renderer, Scene, parse_palette};
+    use crate::render::{Camera, Image, Renderer, Scene};
+    #[cfg(feature = "std")]
+    use crate::render::{NEUTRAL_LIGHTSTYLE_SCALES, PerspSpan, parse_palette};
 
     /// Render `scene` with `options` (none: id's renderer) on `threads`.
     fn draw(scene: &Scene, options: Option<XrayOptions>, threads: usize) -> (Image, Option<XrayFrame>) {
@@ -325,6 +329,7 @@ mod tests {
     const CAPTURE: XrayOptions = XrayOptions { capture: true, lightmaps: None, vis_from: None, exact: false };
 
     /// The shareware pak's map `name`, its palette and colormap, when the pak is here.
+    #[cfg(feature = "std")]
     fn map(name: &str) -> Option<(Bsp, [[u8; 3]; 256], Vec<u8>)> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");
         let Ok(pak) = crate::pak::Pak::open(&path) else {
@@ -367,7 +372,7 @@ mod tests {
                 }
             }
             assert!(rows.iter().all(|&n| n == 1), "every row in one band: {rows:?}");
-            assert_eq!(x.threads as usize, threads);
+            assert_eq!(x.threads as usize, if cfg!(feature = "std") { threads } else { 1 });
             assert!(x.surfaces.iter().flatten().any(|s| s.model == XrayModel::World));
         }
     }
@@ -391,6 +396,7 @@ mod tests {
         assert!(!inside([0.0, -200.0, 40.0]));
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn the_exact_pass_is_the_frame_drawn_exactly() {
         // A grazing view down e1m1's first corridor at id's 16-pixel spans:
@@ -420,6 +426,7 @@ mod tests {
         assert_eq!(x.drawn, x.exact, "exact is exact");
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn the_lightmaps_view_and_another_points_pvs() {
         let Some((bsp, pal, cm)) = map("e1m1") else { return };

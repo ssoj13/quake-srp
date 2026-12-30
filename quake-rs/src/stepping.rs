@@ -33,6 +33,9 @@
 //! [`Stepping::Classic`], the default, is id's per-frame code unchanged: with
 //! the 72 fps gate on it is WinQuake.
 
+#[cfg(not(any(feature = "std", test)))]
+use crate::prelude::FloatExt;
+
 use crate::world::DIST_EPSILON;
 
 /// id's frame time: `Host_FilterTime`'s cap of 72 host frames a second. The

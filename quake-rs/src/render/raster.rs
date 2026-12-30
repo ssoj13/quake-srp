@@ -13,6 +13,8 @@ use super::light::{COLORMAP_LEN, LightMap, colormap_row};
 use super::warp::{TURB_COORD_MASK, TurbTable, turb_phase};
 use super::{Image, Palette, nearest_index};
 use crate::math::{Vec3, dot};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -867,13 +869,25 @@ fn span16_cached(crow: &mut [u8], u: usize, v: usize, g: &SurfGrads, block: &[u8
     let mut ahead = ends.next();
     while let Some((sn, tn)) = ahead {
         ahead = ends.next();
-        let (mut sa, mut ta) = (i64::from(s) * 16, i64::from(t) * 16);
-        let (ds, dt) = (i64::from(sn - s), i64::from(tn - t));
         let seg: &mut [u8; 16] = (&mut crow[k0..k0 + 16]).try_into().expect("16 pixels");
-        for c in seg {
-            *c = block.get((ta >> 20) as usize * bw + (sa >> 20) as usize).copied().unwrap_or(0);
-            sa += ds;
-            ta += dt;
+        // Clamped endpoints below 4096 texels keep every intermediate 12.20
+        // position in a single word, including when the step is negative.
+        if cfg!(any(target_pointer_width = "32", test)) && ((g.bbextents | g.bbextentt) as u32) < (1 << 28) {
+            let (mut sa, mut ta) = ((s as u32) << 4, (t as u32) << 4);
+            let (ds, dt) = ((sn - s) as u32, (tn - t) as u32);
+            for c in seg {
+                *c = block.get((ta >> 20) as usize * bw + (sa >> 20) as usize).copied().unwrap_or(0);
+                sa = sa.wrapping_add(ds);
+                ta = ta.wrapping_add(dt);
+            }
+        } else {
+            let (mut sa, mut ta) = (i64::from(s) * 16, i64::from(t) * 16);
+            let (ds, dt) = (i64::from(sn - s), i64::from(tn - t));
+            for c in seg {
+                *c = block.get((ta >> 20) as usize * bw + (sa >> 20) as usize).copied().unwrap_or(0);
+                sa += ds;
+                ta += dt;
+            }
         }
         (s, t) = (sn, tn);
         k0 += 16;
@@ -881,18 +895,18 @@ fn span16_cached(crow: &mut [u8], u: usize, v: usize, g: &SurfGrads, block: &[u8
     // The last segment: `n` steps land on the span's last pixel, the
     // positions `s + i*ds` with 16.
     let (ss, ts) = match ends.last() {
-        Some((1, (sn, tn))) => (i64::from(sn - s), i64::from(tn - t)),
+        Some((1, (sn, tn))) => (sn - s, tn - t),
         Some((n, (sn, tn))) => (
-            i64::from(((i64::from(sn - s) * RECIPROCAL_16[n]) >> 31) as i32),
-            i64::from(((i64::from(tn - t) * RECIPROCAL_16[n]) >> 31) as i32),
+            ((i64::from(sn - s) * RECIPROCAL_16[n]) >> 31) as i32,
+            ((i64::from(tn - t) * RECIPROCAL_16[n]) >> 31) as i32,
         ),
         None => (0, 0),
     };
-    let (mut ps, mut pt) = (i64::from(s), i64::from(t));
+    let (mut ps, mut pt) = (s, t);
     for c in &mut crow[k0..] {
         *c = block.get((pt >> 16) as usize * bw + (ps >> 16) as usize).copied().unwrap_or(0);
-        ps += ss;
-        pt += ts;
+        ps = ps.wrapping_add(ss);
+        pt = pt.wrapping_add(ts);
     }
 }
 
@@ -1460,7 +1474,7 @@ fn turb_exact(crow: &mut [u8], sp: &Span, fx: &BlockFixed, liquid: &Liquid) {
         let z = 65536.0 / zi;
         let s = ((sz * z) as i64).wrapping_add(fx.sadjust).clamp(0, fx.bbextents) as i32;
         let t = ((tz * z) as i64).wrapping_add(fx.tadjust).clamp(0, fx.bbextentt) as i32;
-        liquid.draw(std::slice::from_mut(c), (s & TURB_COORD_MASK, t & TURB_COORD_MASK), (0, 0));
+        liquid.draw(core::slice::from_mut(c), (s & TURB_COORD_MASK, t & TURB_COORD_MASK), (0, 0));
         zi += sp.dzi;
         sz += sp.dsz;
         tz += sp.dtz;
@@ -1547,6 +1561,56 @@ pub(super) fn span_turb(
     }
 }
 
+// Single-precision, unlit tiles for the embedded renderer. Re-evaluate the
+// planes from the start of each span rather than accumulating f32 drift.
+// Signed truncation before masking matches the generic repeat sampler on
+// either side of the origin. The exact and lightmapped paths stay in f64.
+pub(super) fn span_tile(
+    row: &mut [u8],
+    sp: &Span,
+    grads: &PolyGrads,
+    mt: &crate::bsp::MipTex,
+    shade: f32,
+    colormap: Option<&[u8]>,
+) -> bool {
+    let (w, h) = (mt.width as usize, mt.height as usize);
+    let Some(cm) = colormap.filter(|cm| cm.len() >= COLORMAP_LEN) else { return false };
+    if !w.is_power_of_two() || !h.is_power_of_two() || mt.pixels.len() < w.saturating_mul(h) {
+        return false;
+    }
+    let start = colormap_row(shade) * 256;
+    let colors = &cm[start..start + 256];
+    let [s0, t0] = grads.st_eye.map(|v| v as f32);
+    let (zi, sz, tz) = (sp.zi as f32, sp.sz as f32, sp.tz as f32);
+    let (dzi, dsz, dtz) = (sp.dzi as f32, sp.dsz as f32, sp.dtz as f32);
+    // Reproject at short block boundaries. Inside each block use Q12, with
+    // signed division toward zero just like the direct sampler. No divide per pixel.
+    let project = |x: f32| {
+        let z = 1.0 / (zi + x * dzi);
+        (((sz + x * dsz) * z + s0) * 4096.0, ((tz + x * dtz) * z + t0) * 4096.0)
+    };
+    let width = row.len();
+    let mut prev = project(0.0);
+    for (block, part) in row.chunks_mut(8).enumerate() {
+        let len = part.len();
+        let last = if len == 8 && (block + 1) * 8 < width { 8 } else { len - 1 };
+        let next = project((block * 8 + last) as f32);
+        let scale = 1.0 / last.max(1) as f32;
+        let ds = ((next.0 - prev.0) * scale) as i32;
+        let dt = ((next.1 - prev.1) * scale) as i32;
+        let (mut s, mut t) = (prev.0 as i32, prev.1 as i32);
+        for pixel in part {
+            let u = (s / 4096) as usize & (w - 1);
+            let v = (t / 4096) as usize & (h - 1);
+            *pixel = colors[mt.pixels[v * w + u] as usize];
+            s = s.wrapping_add(ds);
+            t = t.wrapping_add(dt);
+        }
+        prev = next;
+    }
+    true
+}
+
 /// A wall with no surface-cache block (no colormap, no lightmap, or over the
 /// block size cap — never in id's maps), per pixel: the texel at the exact
 /// perspective, lit by the lightmap's factor (or `shade`) through the colormap
@@ -1596,6 +1660,33 @@ pub(super) fn span_tex(
 mod tests {
     use super::*;
     use crate::render::light::COLORMAP_ROWS;
+
+    #[test]
+    fn embedded_tile_wraps_both_axes_and_rejects_invalid_inputs() {
+        let mut mt = crate::bsp::MipTex {
+            name: String::new(),
+            width: 8,
+            height: 4,
+            offsets: [0; 4],
+            pixels: (0..32).collect(),
+            mips: Default::default(),
+            anim: None,
+        };
+        let cm: Vec<u8> = (0..COLORMAP_LEN).map(|i| (i + i / 256) as u8).collect();
+        let plane = |o, dx| Linear { o, dx, dy: 0.0 };
+        let g = PolyGrads { zi: plane(0.5, 0.0), sz: plane(-4.5, 0.5), tz: plane(2.5, -0.5), st_eye: [1.0, 2.0] };
+        let sp = span_at(&g, 0, 1);
+        let mut got = [0; 48];
+        let mut want = [0; 48];
+        span_tex(&mut want, &sp, &g, &mt.pixels, 8, 4, &[[0; 3]; 256], 0.75, None, Some(&cm));
+        assert!(span_tile(&mut got, &sp, &g, &mt, 0.75, Some(&cm)));
+        assert_eq!(got, want);
+        assert!(!span_tile(&mut got, &sp, &g, &mt, 0.75, Some(&cm[..255])));
+        mt.pixels.pop();
+        assert!(!span_tile(&mut got, &sp, &g, &mt, 0.75, Some(&cm)));
+        mt.width = 7;
+        assert!(!span_tile(&mut got, &sp, &g, &mt, 0.75, Some(&cm)));
+    }
 
     /// Draw `rows` of a `w`-wide image through `f`, one span per row from
     /// column `x0`, with the gradients `g` (the rows D_DrawSurfaces would get
@@ -2074,7 +2165,7 @@ mod tests {
                 }
             }
         }
-        eprintln!(
+        std::eprintln!(
             "cheap exact's bound: {spans} spans, {segments} segments, {lane_pixels} lane pixels; worst |R - y/128| - es = {worst:.4} (proof: < 4.54), |Q - X| / es = {worst_interp:.4} (<= 1), rounding / noise = {worst_noise:.4} (<= 1/2)"
         );
         assert!(segments > spans, "most spans have segments by parabola: {segments}");
@@ -2153,7 +2244,7 @@ mod tests {
                 ));
             }
         }
-        eprintln!(
+        std::eprintln!(
             "cheap exact steered: {steered} segments, smallest margin {:.3} units (GUARD_SLACK {GUARD_SLACK}), {} differ",
             min_margin as f64 / 128.0,
             differ.len()

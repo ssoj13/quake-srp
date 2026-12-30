@@ -4,6 +4,9 @@
 //! Source: `WinQuake/sbar.c` — `Sbar_Draw` and its parts, `Sbar_DrawScoreboard`,
 //! `Sbar_IntermissionOverlay`, `Sbar_FinaleOverlay`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::draw::{
     HUD_TRANSPARENT, HUD_VIRT_W, blit_qpic_at, blit_scaled, conchars_pic, draw_tile_clear, scaled_2d, screen_2d,
 };

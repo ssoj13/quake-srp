@@ -26,8 +26,9 @@
 //! (self-contained: has both `progs.dat` and `maps/hip1m1.bsp`), mirroring
 //! `pr_edict.rs`'s `QUAKE_R2M6_DIR` test.
 
+mod support;
+
 use quake_rs::bsp::Bsp;
-use quake_rs::pak::Pak;
 use quake_rs::progs::{OFS_PARM0, Progs};
 use quake_rs::server::{Server, UserCmd};
 
@@ -57,7 +58,7 @@ fn start_trigger_opens_all_five_doors_on_schedule_and_the_closed_doors_block_unt
         eprintln!("QUAKE_HIP1M1_PAK not set; skipping (see this test's doc comment)");
         return;
     };
-    let pak = Pak::open(&pak_path).expect("open hipnotic's pak0.pak");
+    let pak = support::open_pak(&pak_path);
     let progs_bytes = pak.read_file("progs.dat").expect("read").expect("progs.dat present");
     let bsp_bytes = pak.read_file("maps/hip1m1.bsp").expect("read").expect("hip1m1.bsp present");
     let progs = Progs::parse(&progs_bytes).expect("parse progs.dat");

@@ -17,7 +17,7 @@
 //! so the session's streams survive whatever happens to a server — a failed
 //! level load drops its server, not the streams.
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 /// [`QRand::random`]'s state in a fresh session.
 const RANDOM_SEED: u32 = 0x1337_BEEF;
@@ -70,6 +70,8 @@ impl QRand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec::Vec;
 
     #[test]
     fn a_fresh_session_repeats_and_the_streams_are_separate() {

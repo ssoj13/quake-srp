@@ -42,6 +42,8 @@
 //!   sequence — matching how [`crate::particles`] replaced libc `rand()`).
 
 use crate::particles::Lcg;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// `MAX_BEAMS` (`client.h`): the fixed number of simultaneous beam slots.
 pub const MAX_BEAMS: usize = 24;
@@ -151,7 +153,8 @@ pub fn beam_pitch_yaw(dist: [f32; 3]) -> (f32, f32) {
         (pitch, 0.0)
     } else {
         // yaw = (int)(atan2(dist[1], dist[0]) * 180 / M_PI); if (yaw < 0) yaw += 360;
-        let mut yaw = (f64::atan2(f64::from(dist[1]), f64::from(dist[0])) * 180.0 / std::f64::consts::PI) as i32 as f32;
+        let mut yaw =
+            (f64::atan2(f64::from(dist[1]), f64::from(dist[0])) * 180.0 / core::f64::consts::PI) as i32 as f32;
         if yaw < 0.0 {
             yaw += 360.0;
         }
@@ -160,7 +163,7 @@ pub fn beam_pitch_yaw(dist: [f32; 3]) -> (f32, f32) {
         let forward = dist[0] * dist[0] + dist[1] * dist[1];
         let forward = f64::from(forward).sqrt() as f32;
         let mut pitch =
-            (f64::atan2(f64::from(dist[2]), f64::from(forward)) * 180.0 / std::f64::consts::PI) as i32 as f32;
+            (f64::atan2(f64::from(dist[2]), f64::from(forward)) * 180.0 / core::f64::consts::PI) as i32 as f32;
         if pitch < 0.0 {
             pitch += 360.0;
         }

@@ -32,7 +32,9 @@
 //! not — and since id1's own progs never uses one, Classic's identity checks
 //! (`census`, `edicts`, the goldens) do not move either way.
 
-use std::collections::HashMap;
+use crate::collections::HashMap;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// A parsed `loc_english.txt`: every `key = "text"` line, keyed WITHOUT the
 /// leading `$` a QuakeC string immediate carries (`"$qc_got_item"` looks up

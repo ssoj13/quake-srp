@@ -36,6 +36,8 @@ use super::band::Band;
 use super::edge::{frustum_planes, view_edges};
 use super::{Frame, Projection};
 use crate::math::{ROLL, Vec3, add, angle_vectors, c_ftoi, dot, inverse, normalize, scale, sub};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::spr::{
     Frame as SprFrame, SPR_FACING_UPRIGHT, SPR_ORIENTED, SPR_VP_PARALLEL, SPR_VP_PARALLEL_ORIENTED,
     SPR_VP_PARALLEL_UPRIGHT, Sprite, SpriteFrame,
@@ -179,7 +181,7 @@ fn sprite_axes(kind: i32, view: &Axes, modelorg: Vec3, angles: Vec3) -> Option<A
         SPR_VP_PARALLEL_ORIENTED => {
             // `float angle = angles[ROLL] * (M_PI*2 / 360)`; sin and cos in
             // double, kept as floats.
-            let angle = (f64::from(angles[ROLL]) * (std::f64::consts::PI * 2.0 / 360.0)) as f32;
+            let angle = (f64::from(angles[ROLL]) * (core::f64::consts::PI * 2.0 / 360.0)) as f32;
             let (sr, cr) = (f64::from(angle).sin() as f32, f64::from(angle).cos() as f32);
             let (r, u) = (view.vright, view.vup);
             Some(Axes {
@@ -496,7 +498,7 @@ fn setup_sprite(
     let mut clipped = Vec::with_capacity(MAXWORKINGVERTS);
     for plane in &view.clip {
         clip_sprite_face(&winding, plane, &mut clipped);
-        std::mem::swap(&mut winding, &mut clipped);
+        core::mem::swap(&mut winding, &mut clipped);
         // id Sys_Errors at MAXWORKINGVERTS, which clipping a 4-gon by four
         // planes never reaches.
         if winding.len() < 3 || winding.len() >= MAXWORKINGVERTS {

@@ -9,6 +9,8 @@ use super::surf::face_world_poly;
 use super::torch::FaceTorches;
 use crate::bsp::Bsp;
 use crate::math::{Vec3, dot};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 // ---------------------------------------------------------------------------
 // BSP lightmaps (Quake's baked static lighting from the LIGHTING lump)

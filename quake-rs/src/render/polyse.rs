@@ -7,6 +7,8 @@
 use super::alias::{ALIAS_ONSEAM, AliasSetup, FinalVert};
 use super::band::Band;
 use crate::math::c_ftoi;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// The sentinel `D_RasterizeAliasPolySmooth` stores in a span's `count`.
 const SPAN_END: i32 = -999_999;

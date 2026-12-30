@@ -5,15 +5,21 @@ edition = "2021"
 rust-version = "1.74"
 description = "id Software's Quake (1996) in Rust, ported from WinQuake's GPL source: the engine and the quaketool CLI"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/terrapapagalli1516/quake-srp"
+repository = "https://github.com/ssoj13/quake-srp"
 authors = ["Ported from id Software's Quake (GPLv2) by Claude"]
 
-# Zero external dependencies: everything is built on std so `cargo build`
-# works fully offline and there is no version drift. Little-endian decoding
-# uses the built-in `*::from_le_bytes`.
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+quake-storage = { path = "crates/quake-storage" }
+hashbrown = { version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
+num-traits = { version = "0.2.19", default-features = false, features = ["libm"] }
 
 [[bin]]
 name = "quaketool"
+required-features = ["std"]
 path = "src/bin/quaketool/main.rs"
 
 [lib]

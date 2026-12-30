@@ -1,0 +1,8 @@
+[package]
+name = "quake-storage"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "GPL-2.0-or-later"
+description = "Random-access storage for the embedded Quake engine"
+repository = "https://github.com/ssoj13/quake-srp"

@@ -16,6 +16,9 @@
 //! the sound oracle checks (`oracle/sound.py`); where the exact quotient is a
 //! whole number the last bit of the two precisions could in principle differ.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::pak::Pak;
 
 // ---------------------------------------------------------------------------
@@ -366,7 +369,7 @@ mod tests {
         }
         b.extend(b"data");
         b.extend(data_samples.to_le_bytes());
-        b.extend(std::iter::repeat_n(0x80u8, data_samples as usize));
+        b.extend(core::iter::repeat_n(0x80u8, data_samples as usize));
         b
     }
 

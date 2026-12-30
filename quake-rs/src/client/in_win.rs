@@ -50,6 +50,9 @@
 //!   `IN_Commands` does not key (it compares `dwPOV` with the four straight
 //!   directions); that is kept.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::cvar::Cvars;
 use crate::keys::{
     K_AUX1, K_AUX29, K_AUX32, K_DOWNARROW, K_ENTER, K_ESCAPE, K_JOY1, K_LEFTARROW, K_RIGHTARROW, K_UPARROW,
@@ -378,7 +381,7 @@ impl Default for Joystick {
             relative: [false; JOY_MAX_AXES],
             old_buttons: 0,
             old_pov: 0,
-            sent_as: std::array::from_fn(|i| K_JOY1 + i as u8),
+            sent_as: core::array::from_fn(|i| K_JOY1 + i as u8),
             prints: Vec::new(),
         }
     }
@@ -411,7 +414,7 @@ impl Joystick {
 
     /// What `Con_Printf` said since the last call.
     pub fn take_prints(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.prints)
+        core::mem::take(&mut self.prints)
     }
 
     /// A pad is there and `joystick` is on: what the rumble needs.
@@ -501,7 +504,7 @@ impl Joystick {
             self.sent_as[slot] = menu_key(key, dest).unwrap_or(key);
             (self.sent_as[slot], true)
         } else {
-            (std::mem::replace(&mut self.sent_as[slot], key), false)
+            (core::mem::replace(&mut self.sent_as[slot], key), false)
         }
     }
 

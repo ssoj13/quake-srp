@@ -65,6 +65,9 @@
 //! they changed stays as they left it. (id's file lists every value: id's
 //! defaults never changed after release.)
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::cvar::{self, Cvars};
 use crate::keys::Bindings;
 
@@ -255,8 +258,8 @@ impl Settings {
             c.set(&mut self.cvars, &c.get(&values));
         }
         self.binds = match preset {
-            Preset::Classic => std::mem::take(&mut self.binds).without_wheel(),
-            Preset::Slop => std::mem::take(&mut self.binds).with_wheel(),
+            Preset::Classic => core::mem::take(&mut self.binds).without_wheel(),
+            Preset::Slop => core::mem::take(&mut self.binds).with_wheel(),
         };
         self.preset = preset;
     }
@@ -469,7 +472,7 @@ mod tests {
         s.cvars.pixel_size = 3;
         s.cvars.joy.enabled = false;
         s.cvars.joy.deadzone = 0.1;
-        s.binds = std::mem::take(&mut s.binds).without_wheel();
+        s.binds = core::mem::take(&mut s.binds).without_wheel();
         s.cvars.max_edicts = 600;
         let st = s.standing();
         assert_eq!(st.changed, ["joystick", "vid_native", "vid_pixelsize", "sv_max_edicts", "joy_deadzone", "bind"]);

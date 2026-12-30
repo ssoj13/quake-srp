@@ -17,6 +17,9 @@
 //!   `box_on_plane_side` falls back to the general corner formula.
 
 /// `vec3_t` — three single-precision floats. The math module owns this type.
+#[cfg(not(any(test, feature = "std")))]
+use crate::prelude::*;
+
 pub type Vec3 = [f32; 3];
 
 /// Angle index for pitch (`quakedef.h`: `#define PITCH 0`).
@@ -27,7 +30,7 @@ pub const YAW: usize = 1;
 pub const ROLL: usize = 2;
 
 /// `M_PI` as used by `mathlib.h` (`f32::consts::PI`).
-pub const M_PI: f32 = std::f32::consts::PI;
+pub const M_PI: f32 = core::f32::consts::PI;
 
 /// `DEG2RAD(a)` from `mathlib.c`: `( a * M_PI ) / 180.0F`.
 ///
@@ -37,7 +40,7 @@ pub const M_PI: f32 = std::f32::consts::PI;
 #[inline]
 fn deg2rad(a: f32) -> f64 {
     // C: ( a * M_PI ) / 180.0F  — M_PI is the double 3.14159265358979323846.
-    (f64::from(a) * std::f64::consts::PI) / 180.0
+    (f64::from(a) * core::f64::consts::PI) / 180.0
 }
 
 /// The runtime plane, mirroring `mplane_t` from `model.h`:
@@ -231,7 +234,7 @@ pub fn angle_wrap(a: f32) -> f32 {
 #[must_use]
 pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
     // angle = angles[..] * (M_PI*2 / 360);  with M_PI the double 3.14159...
-    let factor = std::f64::consts::PI * 2.0 / 360.0;
+    let factor = core::f64::consts::PI * 2.0 / 360.0;
 
     let angle = f64::from(angles[YAW]) * factor;
     let sy = angle.sin();
@@ -265,7 +268,7 @@ pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
 /// build. The two differ in a vector's last bit or so.
 #[must_use]
 pub fn angle_vectors_f32(angles: Vec3) -> (Vec3, Vec3, Vec3) {
-    let factor = std::f64::consts::PI * 2.0 / 360.0;
+    let factor = core::f64::consts::PI * 2.0 / 360.0;
     let sin_cos = |a: f32| {
         let angle = f64::from((f64::from(a) * factor) as f32);
         (angle.sin() as f32, angle.cos() as f32)

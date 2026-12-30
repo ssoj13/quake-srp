@@ -1546,7 +1546,7 @@ impl Take {
         let v = render::calc_refdef(self.vid.width, self.vid.height, viewsize, false, self.c.sbar_layout).vrect;
         let strength = self.shot.mix_at(t);
         let (bsp, x) = match &self.game {
-            Game::Walk(w) => (&w.bsp, w.renderer.xray_frame()),
+            Game::Walk(w) => (w.bsp.as_ref(), w.renderer.xray_frame()),
             Game::Demo(d) => (&d.bsp, d.renderer.xray_frame()),
         };
         let Some(x) = x else { return };
@@ -1565,7 +1565,7 @@ impl Take {
             return;
         }
         let (bsp, x) = match &self.game {
-            Game::Walk(w) => (&w.bsp, w.renderer.xray_frame()),
+            Game::Walk(w) => (w.bsp.as_ref(), w.renderer.xray_frame()),
             Game::Demo(d) => (&d.bsp, d.renderer.xray_frame()),
         };
         let Some(x) = x else { return };

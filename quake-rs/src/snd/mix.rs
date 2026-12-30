@@ -9,6 +9,9 @@
 //! ([`Mixer::paint`]), so a platform writes it wherever its device reads.
 //! The inner loops keep id's shape: they are the point.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use super::dma::{Channel, Mixer};
 use super::mem::{SfxCache, SfxData};
 
@@ -30,12 +33,14 @@ pub(super) struct PaintState {
     /// `snd_scaletable[32][256]`: an 8-bit sample (as its byte) times a
     /// volume in steps of 8 — 32 volumes, so a channel's 0..255 volume
     /// loses its low 3 bits.
+    #[cfg(feature = "std")]
     scaletable: Vec<[i32; 256]>,
 }
 
 impl PaintState {
     /// `SND_InitScaletable`: `scaletable[i][j] = (signed char)j * i * 8`.
     pub(super) fn new() -> PaintState {
+        #[cfg(feature = "std")]
         let scaletable = (0..32)
             .map(|i| {
                 let mut row = [0; 256];
@@ -45,7 +50,11 @@ impl PaintState {
                 row
             })
             .collect();
-        PaintState { buffer: vec![SamplePair::default(); PAINTBUFFER_SIZE], scaletable }
+        PaintState {
+            buffer: vec![SamplePair::default(); PAINTBUFFER_SIZE],
+            #[cfg(feature = "std")]
+            scaletable,
+        }
     }
 
     /// `SND_PaintChannelFrom8` / `SND_PaintChannelFrom16`: add `count` of
@@ -60,11 +69,22 @@ impl PaintState {
                 // which combined static sounds reach.
                 ch.leftvol = ch.leftvol.clamp(0, 255);
                 ch.rightvol = ch.rightvol.clamp(0, 255);
-                let lscale = &self.scaletable[(ch.leftvol >> 3) as usize];
-                let rscale = &self.scaletable[(ch.rightvol >> 3) as usize];
+                #[cfg(feature = "std")]
+                let scaled = {
+                    let l = &self.scaletable[(ch.leftvol >> 3) as usize];
+                    let r = &self.scaletable[(ch.rightvol >> 3) as usize];
+                    move |s: i8| (l[usize::from(s as u8)], r[usize::from(s as u8)])
+                };
+                // The same signed products avoid a 32 KiB table and two PSRAM loads per sample.
+                #[cfg(not(feature = "std"))]
+                let scaled = {
+                    let (l, r) = (ch.leftvol & !7, ch.rightvol & !7);
+                    move |s: i8| (i32::from(s) * l, i32::from(s) * r)
+                };
                 for (p, &s) in dest.iter_mut().zip(data.get(pos..).unwrap_or_default()) {
-                    p.left = p.left.wrapping_add(lscale[usize::from(s as u8)]);
-                    p.right = p.right.wrapping_add(rscale[usize::from(s as u8)]);
+                    let (left, right) = scaled(s);
+                    p.left = p.left.wrapping_add(left);
+                    p.right = p.right.wrapping_add(right);
                 }
             }
             SfxData::Sixteen(data) => {

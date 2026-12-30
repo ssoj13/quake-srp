@@ -7,6 +7,8 @@
 //! Fixtures used by only one module's tests live next to those tests instead.
 
 use crate::bsp::Bsp;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::progs::{Def, Function, MAX_PARMS, OFS_PARM0, Op, PROG_VERSION, RESERVED_OFS, Statement};
 use crate::server::{NUM_SPAWN_PARMS, Server, parm_global_name};
 

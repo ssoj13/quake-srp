@@ -7,11 +7,13 @@
 //! does. Where id's C would read out of bounds (a bad function or field
 //! number in a value) the port prints `???` instead.
 
-use std::fmt::Write as _;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+use core::fmt::Write as _;
 
 use super::Vm;
 use crate::error::ProgramError;
-use crate::progs::{DEF_SAVEGLOBAL, Def, OP_MAX, Op, Statement, string_in};
+use crate::progs::{DEF_SAVEGLOBAL, Def, OP_MAX, Op, Statement};
 
 /// `pr_opnames[]` (pr_exec.c): id's opcode names, as `PR_PrintStatement`
 /// prints them. The disassembler has its own ([`Op::mnemonic`]): `DIV_F` and
@@ -59,7 +61,7 @@ impl Vm {
 
     /// The name of function `f` (`""` for none or a bad number).
     pub(crate) fn function_name(&self, f: usize) -> &str {
-        self.progs.functions.get(f).map_or("", |f| string_in(&self.strings, f.s_name))
+        self.progs.functions.get(f).map_or("", |f| self.string(f.s_name))
     }
 
     /// The name of the QuakeC function running (`pr_xfunction->s_name`).
@@ -73,16 +75,16 @@ impl Vm {
         let f = |c: u32| f32::from_bits(c);
         match type_ & !DEF_SAVEGLOBAL {
             0 => "void".to_string(),
-            1 => string_in(&self.strings, v[0] as i32).to_string(),
+            1 => self.string(v[0] as i32).to_string(),
             2 => format!("{:5.1}", f(v[0])),
             3 => format!("'{:5.1} {:5.1} {:5.1}'", f(v[0]), f(v[1]), f(v[2])),
             4 => format!("entity {}", v[0] as i32),
             5 => {
                 let def = self.progs.fielddefs.iter().find(|d| u32::from(d.ofs) == v[0]);
-                format!(".{}", def.map_or("???", |d| string_in(&self.strings, d.s_name)))
+                format!(".{}", def.map_or("???", |d| self.string(d.s_name)))
             }
             6 => match self.progs.functions.get(v[0] as usize) {
-                Some(func) => format!("{}()", string_in(&self.strings, func.s_name)),
+                Some(func) => format!("{}()", self.string(func.s_name)),
                 None => "???()".to_string(),
             },
             7 => "pointer".to_string(),
@@ -103,7 +105,7 @@ impl Vm {
             Some(def) => {
                 let cell = |i: usize| self.globals.get(ofs + i).copied().unwrap_or(0);
                 let value = self.value_string(def.type_, [cell(0), cell(1), cell(2)]);
-                format!("{ofs}({}){value}", string_in(&self.strings, def.s_name))
+                format!("{ofs}({}){value}", self.string(def.s_name))
             }
         })
     }
@@ -112,7 +114,7 @@ impl Vm {
     fn global_string_no_contents(&self, ofs: usize) -> String {
         pad20(match self.global_at_ofs(ofs) {
             None => format!("{ofs}(???)"),
-            Some(def) => format!("{ofs}({})", string_in(&self.strings, def.s_name)),
+            Some(def) => format!("{ofs}({})", self.string(def.s_name)),
         })
     }
 
@@ -168,8 +170,8 @@ impl Vm {
             match self.progs.functions.get(f).filter(|_| f != 0) {
                 None => out.push_str("<NO FUNCTION>\n"),
                 Some(func) => {
-                    let file = string_in(&self.strings, func.s_file);
-                    let _ = writeln!(out, "{file:>12} : {}", string_in(&self.strings, func.s_name));
+                    let file = self.string(func.s_file);
+                    let _ = writeln!(out, "{file:>12} : {}", self.string(func.s_name));
                 }
             }
         }
@@ -185,7 +187,7 @@ impl Vm {
         }
         let mut out = format!("\nEDICT {e}:\n");
         for def in self.progs.fielddefs.iter().skip(1) {
-            let name = string_in(&self.strings, def.s_name);
+            let name = self.string(def.s_name);
             if name.len() >= 2 && name.as_bytes()[name.len() - 2] == b'_' {
                 continue; // skip _x, _y, _z vars
             }

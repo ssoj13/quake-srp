@@ -47,6 +47,8 @@
 
 use super::sky::SkyScroll;
 use super::torch::TorchFlicker;
+#[cfg(not(any(feature = "std", test)))]
+use crate::prelude::*;
 use crate::server::LerpLightStyles;
 
 /// id's widest and tallest view (`r_shared.h`: `MAXWIDTH` 1280, `MAXHEIGHT`

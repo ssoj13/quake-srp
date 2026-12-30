@@ -17,6 +17,8 @@ use super::pr_cmds::cvar_value;
 use super::{SETTLE_FRAMETIME, Server, SpawnReport};
 use crate::Result;
 use crate::math::Vec3;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::progs::EType;
 
 // Skill spawnflags (server.h). These mark an entity as absent on a given
@@ -592,6 +594,7 @@ mod tests {
     /// while its 91 statics each kept an edict. `makestatic` frees them as
     /// id's does, and it spawns under id's own ceiling (Classic), with the
     /// live edicts id's C has (`census/packs.py`).
+    #[cfg(feature = "std")]
     #[test]
     #[ignore]
     fn r2m6_spawns_under_ids_600_edicts() {

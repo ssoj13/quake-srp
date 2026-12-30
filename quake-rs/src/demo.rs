@@ -27,9 +27,12 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::error::{QError, Result};
 use crate::server::{MAX_LIGHTSTYLES, ParticleBurst, SoundEvent, StaticSound, TempEntityEvent};
-use std::rc::Rc;
+use alloc::rc::Rc;
 
 // ---------------------------------------------------------------------------
 // protocol.h constants
@@ -910,124 +913,152 @@ fn parse_forcetrack(line: &[u8]) -> i32 {
 /// stream ended on an `svc_disconnect` whose block has a frame (rather than
 /// running out, or disconnecting before the signon completed).
 fn parse_demo_with(bytes: &[u8]) -> Result<(Demo, bool)> {
-    // --- Skip the CD-track header line: digits/'-' up to and including '\n'.
-    // CL_PlayDemo_f reads bytes until '\n'. If there is no newline at all the
-    // file is not a demo.
-    let Some(newline) = bytes.iter().position(|&b| b == b'\n') else {
-        return Err(QError::invalid("demo: missing CD-track header newline"));
-    };
-    let forcetrack = parse_forcetrack(&bytes[..newline]);
-    let mut pos = newline + 1;
+    let mut decoder = DemoDecoder::new(bytes)?;
+    let mut frames = Vec::new();
+    while let Some(frame) = decoder.next(bytes)? {
+        frames.push(frame);
+    }
+    let disconnected = frames.last().is_some_and(|frame| frame.disconnect);
+    Ok((decoder.metadata(frames), disconnected))
+}
 
-    let mut cl = ClientState::new();
-    let mut frames: Vec<DemoFrame> = Vec::new();
-    let mut disconnected = false;
+/// Persistent network state shared by full-file and streaming playback.
+pub(crate) struct DemoDecoder {
+    cl: ClientState,
+    forcetrack: i32,
+    pos: usize,
+    started: bool,
+    finished: bool,
+}
 
-    // --- Block loop (CL_GetMessage demo branch).
-    loop {
-        // Need 4 (length) + 12 (3 floats) = 16 bytes of framing.
-        if pos + 4 > bytes.len() {
-            break; // clean EOF (or trailing garbage shorter than a header)
-        }
-        let len = i32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        pos += 4;
-
-        // A negative or nonsensical length means a corrupt stream: stop cleanly.
-        if len < 0 {
-            break;
-        }
-        let len = len as usize;
-
-        // Three little-endian view angles.
-        if pos + 12 > bytes.len() {
-            break; // truncated framing
-        }
-        let mut block_angles = [0.0f32; 3];
-        for a in block_angles.iter_mut() {
-            *a = f32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-            pos += 4;
-        }
-
-        // The message body. If it overruns the file (or the addition would
-        // overflow on a 32-bit host), stop cleanly (CL_StopPlayback). Using
-        // checked arithmetic keeps us panic-free even in debug builds.
-        let end = match pos.checked_add(len) {
-            Some(e) if e <= bytes.len() => e,
-            _ => break,
+impl DemoDecoder {
+    pub(crate) fn new(bytes: &[u8]) -> Result<Self> {
+        // --- Skip the CD-track header line: digits/'-' up to and including '\n'.
+        // CL_PlayDemo_f reads bytes until '\n'. If there is no newline at all the
+        // file is not a demo.
+        let Some(newline) = bytes.iter().position(|&b| b == b'\n') else {
+            return Err(QError::invalid("demo: missing CD-track header newline"));
         };
-        let msg = &bytes[pos..end];
-        pos = end;
+        let forcetrack = parse_forcetrack(&bytes[..newline]);
+        Ok(Self { cl: ClientState::new(), forcetrack, pos: newline + 1, started: false, finished: false })
+    }
 
-        // CL_GetMessage shifts the previous block's camera angles into
-        // mviewangles[1] and records this block's angles into mviewangles[0],
-        // so CL_RelinkEntities can lerp the demo camera between them. (The
-        // shift happens BEFORE parsing the message body, exactly as in C.)
-        cl.mviewangles[1] = cl.mviewangles[0];
-        cl.mviewangles[0] = block_angles;
-        // A frame's forcelink flags are the ones this block's updates set
-        // (a block without svc_time keeps the entities it does not update).
-        for e in &mut cl.entities {
-            e.forcelink = false;
-        }
-
-        // Parse the message, updating client state (this may advance mtime via
-        // svc_time, set up entity msg history, etc.).
-        let flow = parse_server_message(&mut cl, msg)?;
-
-        // Snapshot AFTER the block — but only once we have a world AND the
-        // signon completed (the first entity update; CL_ParseUpdate's
-        // `cls.signon == SIGNONS-1` promotion). The C draws NOTHING until then
-        // (the loading plaque holds via `scr_disabled_for_loading` until
-        // SCR_EndLoadingPlaque), so the signon blocks' zeroed camera never
-        // reaches the screen. `snapshot` drains this block's pending effect
-        // events into the frame and clears them, so the next block starts
-        // collecting from empty.
-        if cl.have_serverinfo && cl.signon_complete {
-            frames.push(snapshot(&mut cl));
-        } else {
-            // Before drawing starts no frame is emitted, so any stray effect
-            // events parsed in a signon block would otherwise leak into the
-            // first real frame. Drop them to keep frame N's lists == the
-            // events of block N. (Prints too: SCR_EndLoadingPlaque runs
-            // Con_ClearNotify, so signon console text never shows as notify
-            // lines. Persistent STATE — lightstyles, stats, statics, the
-            // clientdata — is of course kept.)
-            cl.pending_particles.clear();
-            cl.pending_tents.clear();
-            cl.pending_sounds.clear();
-            cl.pending_stops.clear();
-            cl.pending_damage.clear();
-            cl.pending_prints.clear();
-            cl.pending_centerprints.clear();
-            cl.pending_stufftext.clear();
-            // The first level's signon track is the demo's own; a later
-            // level's waits for that level's first frame.
-            if frames.is_empty() {
-                cl.signon_cdtrack = cl.pending_cdtrack.take().or(cl.signon_cdtrack);
-            }
-        }
-
-        if let ParseFlow::Stop = flow {
-            // The svc_disconnect block has a frame if drawing had begun.
-            disconnected = cl.have_serverinfo && cl.signon_complete;
-            if let Some(last) = frames.last_mut().filter(|_| disconnected) {
-                last.disconnect = true;
-            }
-            break;
+    pub(crate) fn metadata(&self, frames: Vec<DemoFrame>) -> Demo {
+        let cl = &self.cl;
+        Demo {
+            viewentity: cl.viewentity,
+            level_name: cl.level_name.clone(),
+            model_precache: cl.model_precache.clone(),
+            sound_precache: cl.sound_precache.clone(),
+            static_sounds: cl.static_sounds.clone(),
+            forcetrack: self.forcetrack,
+            cdtrack: cl.signon_cdtrack,
+            frames,
         }
     }
 
-    let demo = Demo {
-        viewentity: cl.viewentity,
-        level_name: cl.level_name,
-        model_precache: cl.model_precache,
-        sound_precache: cl.sound_precache,
-        static_sounds: cl.static_sounds,
-        forcetrack,
-        cdtrack: cl.signon_cdtrack,
-        frames,
-    };
-    Ok((demo, disconnected))
+    pub(crate) fn next(&mut self, bytes: &[u8]) -> Result<Option<DemoFrame>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let mut pos = self.pos;
+        let cl = &mut self.cl;
+        // --- Block loop (CL_GetMessage demo branch).
+        loop {
+            // Need 4 (length) + 12 (3 floats) = 16 bytes of framing.
+            if pos + 4 > bytes.len() {
+                break; // clean EOF (or trailing garbage shorter than a header)
+            }
+            let len = i32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+            pos += 4;
+
+            // A negative or nonsensical length means a corrupt stream: stop cleanly.
+            if len < 0 {
+                break;
+            }
+            let len = len as usize;
+
+            // Three little-endian view angles.
+            if pos + 12 > bytes.len() {
+                break; // truncated framing
+            }
+            let mut block_angles = [0.0f32; 3];
+            for a in block_angles.iter_mut() {
+                *a = f32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+                pos += 4;
+            }
+
+            // The message body. If it overruns the file (or the addition would
+            // overflow on a 32-bit host), stop cleanly (CL_StopPlayback). Using
+            // checked arithmetic keeps us panic-free even in debug builds.
+            let end = match pos.checked_add(len) {
+                Some(e) if e <= bytes.len() => e,
+                _ => break,
+            };
+            let msg = &bytes[pos..end];
+            pos = end;
+
+            // CL_GetMessage shifts the previous block's camera angles into
+            // mviewangles[1] and records this block's angles into mviewangles[0],
+            // so CL_RelinkEntities can lerp the demo camera between them. (The
+            // shift happens BEFORE parsing the message body, exactly as in C.)
+            cl.mviewangles[1] = cl.mviewangles[0];
+            cl.mviewangles[0] = block_angles;
+            // A frame's forcelink flags are the ones this block's updates set
+            // (a block without svc_time keeps the entities it does not update).
+            for e in &mut cl.entities {
+                e.forcelink = false;
+            }
+
+            // Parse the message, updating client state (this may advance mtime via
+            // svc_time, set up entity msg history, etc.).
+            let flow = parse_server_message(cl, msg)?;
+
+            // Snapshot AFTER the block — but only once we have a world AND the
+            // signon completed (the first entity update; CL_ParseUpdate's
+            // `cls.signon == SIGNONS-1` promotion). The C draws NOTHING until then
+            // (the loading plaque holds via `scr_disabled_for_loading` until
+            // SCR_EndLoadingPlaque), so the signon blocks' zeroed camera never
+            // reaches the screen. `snapshot` drains this block's pending effect
+            // events into the frame and clears them, so the next block starts
+            // collecting from empty.
+            if cl.have_serverinfo && cl.signon_complete {
+                self.started = true;
+                let mut frame = snapshot(cl);
+                frame.disconnect = matches!(flow, ParseFlow::Stop);
+                self.finished = frame.disconnect;
+                self.pos = pos;
+                return Ok(Some(frame));
+            } else {
+                // Before drawing starts no frame is emitted, so any stray effect
+                // events parsed in a signon block would otherwise leak into the
+                // first real frame. Drop them to keep frame N's lists == the
+                // events of block N. (Prints too: SCR_EndLoadingPlaque runs
+                // Con_ClearNotify, so signon console text never shows as notify
+                // lines. Persistent STATE — lightstyles, stats, statics, the
+                // clientdata — is of course kept.)
+                cl.pending_particles.clear();
+                cl.pending_tents.clear();
+                cl.pending_sounds.clear();
+                cl.pending_stops.clear();
+                cl.pending_damage.clear();
+                cl.pending_prints.clear();
+                cl.pending_centerprints.clear();
+                cl.pending_stufftext.clear();
+                // The first level's signon track is the demo's own; a later
+                // level's waits for that level's first frame.
+                if !self.started {
+                    cl.signon_cdtrack = cl.pending_cdtrack.take().or(cl.signon_cdtrack);
+                }
+            }
+
+            if let ParseFlow::Stop = flow {
+                break;
+            }
+        }
+        self.finished = true;
+        Ok(None)
+    }
 }
 
 /// Build a [`DemoFrame`] from the current client state.
@@ -1115,16 +1146,16 @@ fn snapshot(cl: &mut ClientState) -> DemoFrame {
     }
 
     // Move this block's accumulated effect events into the frame and leave the
-    // client's pending lists empty for the next block (std::mem::take swaps in
+    // client's pending lists empty for the next block (core::mem::take swaps in
     // a fresh empty Vec without cloning).
-    let particles = std::mem::take(&mut cl.pending_particles);
-    let temp_entities = std::mem::take(&mut cl.pending_tents);
-    let sounds = std::mem::take(&mut cl.pending_sounds);
-    let stop_sounds = std::mem::take(&mut cl.pending_stops);
-    let damage = std::mem::take(&mut cl.pending_damage);
-    let prints = std::mem::take(&mut cl.pending_prints);
-    let centerprints = std::mem::take(&mut cl.pending_centerprints);
-    let stufftext = std::mem::take(&mut cl.pending_stufftext);
+    let particles = core::mem::take(&mut cl.pending_particles);
+    let temp_entities = core::mem::take(&mut cl.pending_tents);
+    let sounds = core::mem::take(&mut cl.pending_sounds);
+    let stop_sounds = core::mem::take(&mut cl.pending_stops);
+    let damage = core::mem::take(&mut cl.pending_damage);
+    let prints = core::mem::take(&mut cl.pending_prints);
+    let centerprints = core::mem::take(&mut cl.pending_centerprints);
+    let stufftext = core::mem::take(&mut cl.pending_stufftext);
 
     DemoFrame {
         time: cl.mtime[0],

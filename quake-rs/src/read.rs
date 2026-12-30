@@ -6,6 +6,9 @@
 //! endian-correct on any platform, and out-of-range reads return a
 //! [`QError::Truncated`] instead of reading past the buffer.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::error::{QError, Result};
 
 /// A sequential reader over a borrowed byte slice.

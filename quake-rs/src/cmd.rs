@@ -15,6 +15,9 @@
 //! the one table. The function type is the platform's: this module only
 //! needs the names.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 /// `Cbuf_Execute`'s split of the command buffer into command lines: at a
 /// newline, or at a `;` outside double quotes. Empty lines are dropped.
 pub fn split_lines(text: &str) -> Vec<&str> {

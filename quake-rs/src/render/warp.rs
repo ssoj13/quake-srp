@@ -5,6 +5,8 @@
 //! math and `D_WarpScreen`; the sine table is `R_InitTurb` (`r_main.c`).
 
 use super::Image;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// `D_WarpScreen` (d_scan.c): the underwater sine wobble, applied when the
 /// view leaf is in water/slime/lava (`r_waterwarp`, default on). `view` is the
@@ -222,6 +224,7 @@ fn extend_intsintable(tab: &mut Vec<i32>, n: usize, scale: f64) {
 /// software liquid warp drives a 128-cycle sine table by the integer part of the
 /// OTHER axis' 16.16 texel coordinate, scrolled by `time*SPEED`.
 const TURB_CYCLE: usize = 128;
+#[cfg(test)]
 /// `AMP` (`8*0x10000`) — the table swings `8 + 8*sin` texels in 16.16 fixed point
 /// (0..16 texels; the +8 DC bias is wrapped off by the 64-texel liquid texture
 /// downstream, exactly as `&63` in `d_scan.c`).
@@ -235,20 +238,59 @@ const TURB_SPEED: f32 = 20.0;
 /// and id's truncated `3.14159` makes the table NOT exactly 128-periodic, so the
 /// first `2*CYCLE` entries are kept rather than one wrapped cycle.
 pub(super) struct TurbTable {
-    tab: [i32; 2 * TURB_CYCLE],
+    tab: &'static [i32; 2 * TURB_CYCLE],
 }
 
+// The same fixed-point samples for every frame and every map. Keep one
+// copy in read-only memory instead of computing 256 sines per view.
+#[rustfmt::skip]
+static TURB_SAMPLES: [i32; 2 * TURB_CYCLE] = [
+     524288,  550013,  575677,  601216,  626571,  651679,  676480,  700915,
+     724924,  748449,  771435,  793825,  815566,  836605,  856892,  876378,
+     895015,  912759,  929567,  945399,  960217,  973984,  986668,  998238,
+    1008666, 1017928, 1026000, 1032863, 1038501, 1042901, 1046051, 1047944,
+    1048575, 1047944, 1046051, 1042901, 1038502, 1032863, 1026000, 1017928,
+    1008667,  998239,  986669,  973985,  960218,  945400,  929568,  912760,
+     895016,  876379,  856893,  836606,  815567,  793826,  771436,  748451,
+     724925,  700916,  676481,  651680,  626572,  601218,  575678,  550014,
+     524289,  498563,  472900,  447360,  422005,  396897,  372096,  347662,
+     323653,  300127,  277141,  254751,  233010,  211971,  191684,  172198,
+     153561,  135817,  119009,  103177,   88359,   74592,   61908,   50338,
+      39909,   30648,   22576,   15712,   10074,    5674,    2524,     631,
+          0,     631,    2524,    5674,   10073,   15711,   22575,   30646,
+      39908,   50336,   61906,   74589,   88357,  103174,  119006,  135814,
+     153558,  172195,  191681,  211967,  233007,  254747,  277138,  300123,
+     323649,  347658,  372092,  396893,  422001,  447356,  472896,  498559,
+     524285,  550010,  575674,  601214,  626568,  651676,  676477,  700912,
+     724921,  748447,  771433,  793823,  815564,  836603,  856890,  876375,
+     895013,  912757,  929566,  945398,  960215,  973983,  986667,  998237,
+    1008665, 1017927, 1025999, 1032862, 1038501, 1042900, 1046051, 1047944,
+    1048575, 1047944, 1046051, 1042901, 1038502, 1032864, 1026001, 1017929,
+    1008668,  998240,  986670,  973986,  960219,  945402,  929570,  912762,
+     895018,  876381,  856895,  836609,  815570,  793829,  771439,  748453,
+     724928,  700919,  676484,  651683,  626575,  601221,  575681,  550017,
+     524292,  498566,  472902,  447363,  422008,  396900,  372099,  347664,
+     323655,  300129,  277144,  254753,  233012,  211973,  191686,  172201,
+     153563,  135819,  119010,  103178,   88361,   74593,   61909,   50339,
+      39910,   30649,   22577,   15713,   10074,    5675,    2525,     631,
+          0,     631,    2524,    5673,   10073,   15711,   22574,   30646,
+      39907,   50335,   61904,   74588,   88355,  103172,  119004,  135812,
+     153556,  172193,  191679,  211965,  233004,  254745,  277135,  300121,
+     323646,  347655,  372090,  396891,  421999,  447353,  472893,  498556,
+];
+
 impl TurbTable {
-    /// Build the table once at render start (`f64::sin` is not `const`).
-    // `3.14159` is id's literal; exact pi would move entries (see `intsintable`).
-    #[allow(clippy::approx_constant)]
-    pub(super) fn new() -> TurbTable {
-        let mut tab = [0i32; 2 * TURB_CYCLE];
-        for (i, e) in tab.iter_mut().enumerate() {
-            // C: int = int + double*int -> double, then truncated to int.
-            *e = (TURB_AMP + ((i as f64) * 3.14159 * 2.0 / TURB_CYCLE as f64).sin() * TURB_AMP) as i32;
-        }
-        TurbTable { tab }
+    pub(super) const fn new() -> TurbTable {
+        TurbTable { tab: &TURB_SAMPLES }
+    }
+}
+
+#[test]
+#[allow(clippy::approx_constant)]
+fn turb_samples_match_init_turb() {
+    for (i, &sample) in TURB_SAMPLES.iter().enumerate() {
+        let angle = i as f64 * 3.14159 * 2.0 / TURB_CYCLE as f64;
+        assert_eq!(sample, (TURB_AMP + angle.sin() * TURB_AMP) as i32, "sample {i}");
     }
 }
 

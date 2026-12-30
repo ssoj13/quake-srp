@@ -34,6 +34,8 @@
 //! * All arithmetic is plain `f32`; there is no indexing that could be out of
 //!   bounds.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::stepping::{ID_FRAMETIME, Stepping};
 
 /// How a particle is animated each frame (the C `particle_t::type`,
@@ -675,7 +677,7 @@ impl ParticleSystem {
         tracercount: &mut u32,
         rng: &mut Lcg,
     ) {
-        let from = std::mem::replace(&mut head.origin, to);
+        let from = core::mem::replace(&mut head.origin, to);
         match step.stepping {
             Stepping::Classic => self.spawn_rocket_trail(from, to, ttype, tracercount, step.now, rng),
             Stepping::Uncapped => {

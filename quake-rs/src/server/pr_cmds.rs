@@ -595,6 +595,8 @@ mod tests {
     use crate::progs::{OFS_RETURN, Op, Progs, Statement};
     use crate::server::testutil::*;
     use crate::server::{Server, WorldModel};
+    #[cfg(not(feature = "std"))]
+    use alloc::boxed::Box;
 
     // ---------------------------------------------------------- makestatic
 
@@ -838,6 +840,7 @@ mod tests {
     /// `walk_frame` does once the finale text is fully shown and a button
     /// pressed) lets `finale_check` -> `finale_transition` queue
     /// `menu_credits` ([`Server::take_pending_menu_credits`]).
+    #[cfg(feature = "std")]
     #[test]
     #[ignore]
     fn hipend_ending_runs_finale_check_to_menu_credits() {
@@ -929,6 +932,7 @@ mod tests {
     /// otherwise the same proof as `hipend_ending_runs_finale_check_to_menu_credits`,
     /// cross-checking the same builtin/outbox plumbing against Rogue's own
     /// compiled progs.dat, not just Hipnotic's.
+    #[cfg(feature = "std")]
     #[test]
     #[ignore]
     fn r2m8_ending_runs_finale_5_to_menu_credits() {

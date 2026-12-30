@@ -4,6 +4,9 @@
 //! Source: `WinQuake/draw.c` — `Draw_Pic`, `Draw_Character`, `Draw_String`,
 //! `Draw_FadeScreen`, `Draw_TileClear`, and `Draw_Init`'s `conchars`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::render::Image;
 
 /// The transparent palette index in Quake's HUD pics: texels equal to 255 are
@@ -14,7 +17,8 @@ pub(crate) const HUD_TRANSPARENT: u8 = 255;
 /// 320 wide, centred on wider screens.
 pub(crate) const HUD_VIRT_W: f32 = 320.0;
 
-thread_local! {
+#[cfg(any(feature = "std", test))]
+std::thread_local! {
     /// The "scaled 2-D" extra ([`set_scaled_2d`]); off = id.
     static SCALED_2D: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -31,13 +35,21 @@ thread_local! {
 /// out wider than 320, the level-complete screen, which id draws at absolute
 /// coordinates, is centred as the status bar is
 /// ([`draw_intermission_overlay`](crate::sbar::draw_intermission_overlay)).
+#[cfg(any(feature = "std", test))]
 pub fn set_scaled_2d(on: bool) {
     SCALED_2D.with(|c| c.set(on));
 }
 
-/// Whether the "scaled 2-D" extra is on ([`set_scaled_2d`]).
+/// Whether the "scaled 2-D" extra is on. Embedded screens use native pixels.
+#[cfg(any(feature = "std", test))]
 pub fn scaled_2d() -> bool {
     SCALED_2D.with(|c| c.get())
+}
+
+/// Embedded targets draw the HUD at native resolution, with no shared state.
+#[cfg(not(any(feature = "std", test)))]
+pub const fn scaled_2d() -> bool {
+    false
 }
 
 /// Tests: the "scaled 2-D" extra set for as long as the guard lives, then

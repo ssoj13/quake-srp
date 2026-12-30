@@ -26,6 +26,9 @@
 //! Without a disc nothing here runs, as with id's `cd_null.c`, which is what
 //! the C oracle is built with.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 /// Track numbers run 1..=99 (Red Book); `remap` covers 0..100 as cd_win.c's.
 pub const MAX_TRACKS: usize = 100;
 

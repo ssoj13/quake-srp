@@ -34,8 +34,9 @@
 //! (self-contained: has `progs.dat` and `maps/start.bsp` both), mirroring
 //! `pr_edict.rs`'s `QUAKE_R2M6_DIR` test.
 
+mod support;
+
 use quake_rs::bsp::Bsp;
-use quake_rs::pak::Pak;
 use quake_rs::progs::Progs;
 use quake_rs::server::{Server, UserCmd};
 
@@ -53,7 +54,7 @@ fn closed_rotating_door_blocks_the_player_and_opens_once_triggered() {
         eprintln!("QUAKE_HIP1M1_PAK not set; skipping (see this test's doc comment)");
         return;
     };
-    let pak = Pak::open(&pak_path).expect("open hipnotic's pak0.pak");
+    let pak = support::open_pak(&pak_path);
     let progs_bytes = pak.read_file("progs.dat").expect("read").expect("progs.dat present");
     let bsp_bytes = pak.read_file("maps/start.bsp").expect("read").expect("start.bsp present");
     let progs = Progs::parse(&progs_bytes).expect("parse progs.dat");

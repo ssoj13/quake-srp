@@ -40,7 +40,7 @@
 //! `CL_RelinkEntities`), and when the clock goes back (a new level, a demo
 //! played again). `quaketool framerate --lerpmove` measures the result.
 
-use std::collections::HashMap;
+use crate::collections::HashMap;
 
 /// How the client draws step movers (`r_lerpmove`): set by the host each
 /// frame, like [`crate::stepping::Stepping`].
@@ -91,8 +91,8 @@ impl Glide {
         }
         let blend = (((time - self.start) / f64::from(self.length)) as f32).clamp(0.0, 1.0);
         Pose {
-            origin: std::array::from_fn(|i| self.from.origin[i] + blend * (self.to.origin[i] - self.from.origin[i])),
-            angles: std::array::from_fn(|i| {
+            origin: core::array::from_fn(|i| self.from.origin[i] + blend * (self.to.origin[i] - self.from.origin[i])),
+            angles: core::array::from_fn(|i| {
                 self.from.angles[i] + blend * short_way(self.to.angles[i] - self.from.angles[i])
             }),
         }
@@ -169,6 +169,7 @@ impl StepGlides {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     /// A mover stepping `step` units along x every `interval` s, drawn at
     /// `hz` for `secs`: the x it is drawn at in each frame.

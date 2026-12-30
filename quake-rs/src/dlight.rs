@@ -41,6 +41,9 @@
 //!    same slot every frame, so the light tracks the entity instead of filling
 //!    the pool.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::math::angle_vectors;
 use crate::particles::Lcg;
 use crate::server::{EF_BRIGHTLIGHT, EF_DIMLIGHT, EF_MUZZLEFLASH};
@@ -246,7 +249,7 @@ impl DynamicLights {
             let (forward, _right, _up) = angle_vectors(angles);
             // `dl->origin[2] += 16`, then `VectorMA (dl->origin, 18, fv, ...)`.
             let raised = [origin[0], origin[1], origin[2] + 16.0];
-            let muzzle = std::array::from_fn(|i| raised[i] + 18.0 * forward[i]);
+            let muzzle = core::array::from_fn(|i| raised[i] + 18.0 * forward[i]);
             self.alloc(key, muzzle, jittered(200.0), (now + 0.1) as f32, 0.0, 32.0, now);
         }
         if effects & EF_BRIGHTLIGHT != 0 {

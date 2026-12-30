@@ -36,6 +36,9 @@
 //! id's 1996 controls are one explicit step away, never a preset:
 //! [`Cvars::with_id_controls`], the console's `idcontrols`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::client::host::FrameCap;
 use crate::client::in_win::JoyCvars;
 use crate::client::lerpmodels::LerpModels;
@@ -435,8 +438,8 @@ impl Cvar {
     }
 }
 
-impl std::fmt::Debug for Cvar {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Cvar {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Cvar").field("name", &self.name).field("archive", &self.archive).finish()
     }
 }
@@ -700,7 +703,7 @@ mod tests {
             v.set(&mut c, &v.get(&slop));
         }
         assert_eq!(c, slop, "setting each cvar to the slop value's string gives the slop cvars");
-        let names: std::collections::HashSet<_> = CVARS.iter().map(|c| c.name).collect();
+        let names: crate::collections::HashSet<_> = CVARS.iter().map(|c| c.name).collect();
         assert_eq!(names.len(), CVARS.len(), "no name twice");
     }
 

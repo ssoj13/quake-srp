@@ -4,6 +4,7 @@ use super::{Image, Renderer, Scene, demo_room};
 use crate::bsp::Bsp;
 use crate::math::Vec3;
 use crate::wad::Qpic;
+use alloc::vec::Vec;
 
 /// Build a tiny but valid single-skin single-frame MDL whose frame-0
 /// triangle, after the model->world transform, sits in front of the camera.

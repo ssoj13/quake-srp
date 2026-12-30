@@ -25,6 +25,9 @@
 //! default, [`Fixes::ALL`], repairs four things id's code gets wrong; each
 //! [`Fixes`] field says what and why.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use super::mem::{LoadOptions, SfxId, SfxTable};
 use super::mix::PaintState;
 use crate::bsp::NUM_AMBIENTS;
@@ -634,7 +637,7 @@ impl Mixer {
     /// already mixed ahead to be silenced (`S_ClearBuffer`: id zeroes its DMA
     /// buffer; here the buffer is the platform's).
     pub fn take_clear(&mut self) -> bool {
-        std::mem::take(&mut self.clear)
+        core::mem::take(&mut self.clear)
     }
 
     // -----------------------------------------------------------------------

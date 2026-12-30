@@ -20,7 +20,9 @@
 use super::pr_cmds::install_engine_builtins;
 use super::sv_world::link_edict;
 use super::{EntFlags, GameMode, MoveType, NUM_SPAWN_PARMS, Server, Solid, SysFn, WorldModel};
-use std::collections::HashMap;
+use crate::collections::HashMap;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 use crate::Result;
 use crate::bsp::{Bsp, CONTENTS_SOLID};
@@ -29,7 +31,7 @@ use crate::progs::Progs;
 use crate::render::point_in_leaf;
 use crate::stepping::Stepping;
 use crate::vm::Vm;
-use std::rc::Rc;
+use alloc::rc::Rc;
 
 /// `EF_MUZZLEFLASH` (`quakedef.h`): the firing entity emits a brief, bright
 /// forward-offset light (`CL_RelinkEntities`).
@@ -66,7 +68,8 @@ impl Server {
     /// sprites ±half their size). The interactive engines (wasm shell,
     /// quaketool) pass `Some(pak)`; the test suite uses [`new`] (`None`) and
     /// keeps a zero box for them.
-    pub fn with_pak(bsp: Bsp, progs: Progs, pak: Option<crate::pak::Pak>) -> Result<Server> {
+    pub fn with_pak(bsp: impl Into<Rc<Bsp>>, progs: Progs, pak: Option<crate::pak::Pak>) -> Result<Server> {
+        let bsp = bsp.into();
         // Capture the entity text before the BSP moves into the host.
         let entities = bsp.entities.clone();
 
@@ -103,7 +106,7 @@ impl Server {
             mode,
             entities,
             player: None,
-            lightstyles: std::array::from_fn(|_| String::new()),
+            lightstyles: core::array::from_fn(|_| String::new()),
             statics: Vec::new(),
             map_name: String::new(),
             client_spawn_parms: [0.0; NUM_SPAWN_PARMS],

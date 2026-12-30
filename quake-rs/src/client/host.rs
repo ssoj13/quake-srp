@@ -4,6 +4,9 @@
 //! Ported from Quake (GPLv2). Copyright (C) 1996-1997 Id Software, Inc.
 //! Source: `WinQuake/host.c`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use super::{SoundCall, Walk};
 use crate::QError;
 

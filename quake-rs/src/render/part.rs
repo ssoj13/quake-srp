@@ -7,6 +7,8 @@
 use super::band::Band;
 use super::{Camera, Image, ViewGeom, horizontal_fov};
 use crate::math::{Vec3, dot, sub};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// Draw a set of engine particles into `image`, z-tested and depth-written
 /// against the shared `zbuf`: id's `D_DrawParticle` (`d_part.c`, the portable

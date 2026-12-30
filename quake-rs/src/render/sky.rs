@@ -26,6 +26,8 @@
 use super::surf::{SurfKind, classify_surface};
 use crate::bsp::Bsp;
 use crate::math::Vec3;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// `SKYSIZE` (d_iface.h): each sky layer is 128x128 texels.
 const SKYSIZE: i32 = 128;
@@ -291,7 +293,7 @@ fn sky_span(out: &mut [u8], u: i32, v: i32, count: i32, view: &SkyView, sample: 
         // The segment's pixels: as many as `out` still has (the callers'
         // `count` is `out`'s length).
         let n = (spancount as usize).min(out.len());
-        let (segment, rest) = std::mem::take(&mut out).split_at_mut(n);
+        let (segment, rest) = core::mem::take(&mut out).split_at_mut(n);
         for p in segment {
             *p = sample(s, t);
             s = s.wrapping_add(sstep);

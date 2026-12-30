@@ -46,6 +46,10 @@
 //! checks (`PR_LoadProgs`'s version and `PROGHEADER_CRC`), and leaves
 //! anything builtin-shaped to the call that may never come.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
+#[cfg(feature = "std")]
 use std::path::{Path, PathBuf};
 
 use crate::pak::Pak;
@@ -61,6 +65,7 @@ pub const PROGHEADER_CRC: i32 = 5927;
 
 /// The most `pakN.pak` files a directory's search goes through: id's loop
 /// has no bound but the first missing one.
+#[cfg(feature = "std")]
 const MAX_PAKS: usize = 100;
 
 /// `pop[]` (common.c): "this graphic needs to be in the pak file to use
@@ -92,6 +97,7 @@ pub fn pop_lmp() -> Vec<u8> {
 
 /// What `COM_InitFilesystem` and `COM_CheckRegistered` found.
 #[derive(Debug, Clone)]
+#[cfg(feature = "std")]
 pub struct Filesystem {
     /// The head of the search path (`com_searchpaths`): every game file is
     /// read through it.
@@ -118,10 +124,11 @@ pub struct Filesystem {
 /// `com_gamedir` (returned as [`Filesystem::gamedir`]) becomes whichever
 /// directory was added last. An `Err` is one of id's `Sys_Error`s, in id's
 /// words: the game does not start.
+#[cfg(feature = "std")]
 pub fn init_filesystem(basedir: &Path, mod_dirs: &[&str], force_modified: bool) -> Result<Filesystem, String> {
     let mut log = Vec::new();
     let mut dirs: Vec<(PathBuf, Vec<Pak>)> = Vec::new();
-    for name in std::iter::once(GAMENAME).chain(mod_dirs.iter().copied()) {
+    for name in core::iter::once(GAMENAME).chain(mod_dirs.iter().copied()) {
         let dir = basedir.join(name);
         let packs = load_packs(&dir, &mut log)?;
         dirs.push((dir, packs));
@@ -144,6 +151,7 @@ pub fn init_filesystem(basedir: &Path, mod_dirs: &[&str], force_modified: bool) 
 /// `dir` with no `pak0.pak` (a mod directory that does not exist, or has
 /// none) yields no packs; `COM_FindFile` still falls through to its loose
 /// files, which is simply nothing found.
+#[cfg(feature = "std")]
 fn load_packs(dir: &Path, log: &mut Vec<String>) -> Result<Vec<Pak>, String> {
     let mut packs = Vec::new();
     for i in 0..MAX_PAKS {
@@ -164,6 +172,7 @@ fn load_packs(dir: &Path, log: &mut Vec<String>) -> Result<Vec<Pak>, String> {
 /// front of it in order, so the last pak is searched first. `registered` is
 /// `static_registered`, one value for every directory (id's is a single
 /// global), gating loose files below each directory alike.
+#[cfg(feature = "std")]
 fn add_game_directory(dir: &Path, packs: &[Pak], registered: bool, rest: Option<Pak>) -> Pak {
     let base = Pak::directory(dir, registered);
     let base = if let Some(rest) = rest { base.over(rest) } else { base };
@@ -173,6 +182,7 @@ fn add_game_directory(dir: &Path, packs: &[Pak], registered: bool, rest: Option<
 /// Every directory in `dirs` (id's order: `id1`, then each mod directory),
 /// chained with [`add_game_directory`] so each is searched before the ones
 /// that came before it.
+#[cfg(feature = "std")]
 fn build_search_path(dirs: &[(PathBuf, Vec<Pak>)], registered: bool) -> Pak {
     let mut chain: Option<Pak> = None;
     for (dir, packs) in dirs {
@@ -183,6 +193,7 @@ fn build_search_path(dirs: &[(PathBuf, Vec<Pak>)], registered: bool) -> Pak {
 
 /// `COM_LoadPackFile`'s `Sys_Error`s: not a pack, too many files (or, the
 /// port's, a directory that is not all there).
+#[cfg(feature = "std")]
 fn load_pack_error(file: &Path, e: &crate::QError) -> String {
     match e {
         crate::QError::BadMagic { .. } => format!("{} is not a packfile", file.display()),
@@ -275,6 +286,7 @@ mod tests {
 
     /// A game directory under `target/` (never /tmp) holding `paks`, as
     /// `pak0.pak`, `pak1.pak`, … .
+    #[cfg(feature = "std")]
     fn basedir(name: &str, paks: &[Vec<u8>]) -> PathBuf {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-common").join(name);
         let _ = std::fs::remove_dir_all(&base);
@@ -333,11 +345,13 @@ mod tests {
         img
     }
 
+    #[cfg(feature = "std")]
     fn pak0() -> Vec<u8> {
         write_pack(&[("progs.dat", &progs_image(&[1, -1, -78], PROGHEADER_CRC)), ("maps/e1m1.bsp", b"e1m1")])
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn a_modified_shareware_game_is_refused_and_pop_lmp_registers_it() {
         // COM_LoadPackFile sets com_modified for any pack that is not id's pak0;
         // without gfx/pop.lmp that is Sys_Error.
@@ -374,6 +388,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn a_pop_lmp_that_is_not_ids_is_a_corrupted_data_file() {
         let mut pop = pop_lmp();
         pop[21] ^= 1;
@@ -384,6 +399,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn the_search_stops_at_the_first_missing_pak_and_refuses_a_non_pack() {
         // pak2 without pak1 is never loaded (COM_AddGameDirectory's loop ends).
         let base = basedir("gap", &[pak0()]);
@@ -400,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn a_loose_pop_lmp_registers_as_id_found_it() {
         // COM_CheckRegistered searches with static_registered still 1: a loose
         // gfx/pop.lmp counts, and then loose files in subdirectories do too.
@@ -437,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn mod_dirs_layer_over_id1_in_ids_order_and_the_last_becomes_com_gamedir() {
         // id1/pak0 has e1m1, id1/pak1 is a registered pak1 (pop.lmp): the real
         // shape, since a mission pack's own pak0.pak carries no pop.lmp and
@@ -479,6 +497,7 @@ mod tests {
     /// id's own data: the shareware `pak0.pak` alone is id's shareware game,
     /// unmodified, and its progs.dat has id's CRC and only id's builtins.
     #[test]
+    #[cfg(feature = "std")]
     fn ids_shareware_pak_is_the_shareware_game() {
         let pak0 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");
         let Ok(bytes) = std::fs::read(&pak0) else {

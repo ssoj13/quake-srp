@@ -7,7 +7,10 @@
 //!
 //! This module is pure data + decoding; execution lives in [`crate::vm`].
 
+use crate::collections::HashMap;
 use crate::error::{QError, Result};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::read::Reader;
 
 /// `PROG_VERSION` — the only bytecode version the original engine accepts.
@@ -249,9 +252,9 @@ pub struct Progs {
     /// occurrence wins, matching the old linear `find_field`). Resolving a field by
     /// name is on the hot path of every `ent_get_*`/`ent_set_*` call (thousands per
     /// frame); the map makes it O(1) instead of an O(numfielddefs) string scan.
-    field_ofs_map: std::collections::HashMap<String, u16>,
+    field_ofs_map: HashMap<Box<str>, u16>,
     /// Global name -> global cell offset, same rationale for `gget_*`/`gset_*`.
-    global_ofs_map: std::collections::HashMap<String, u16>,
+    global_ofs_map: HashMap<Box<str>, u16>,
 }
 
 impl Progs {
@@ -359,13 +362,13 @@ impl Progs {
 
         // Build the name->offset caches once (first occurrence wins, matching the
         // old linear scans). Done here so every later lookup is O(1).
-        let mut field_ofs_map = std::collections::HashMap::with_capacity(fielddefs.len());
+        let mut field_ofs_map = HashMap::with_capacity(fielddefs.len());
         for d in &fielddefs {
-            field_ofs_map.entry(string_in(&strings, d.s_name).to_string()).or_insert(d.ofs);
+            field_ofs_map.entry(string_in(&strings, d.s_name).into()).or_insert(d.ofs);
         }
-        let mut global_ofs_map = std::collections::HashMap::with_capacity(globaldefs.len());
+        let mut global_ofs_map = HashMap::with_capacity(globaldefs.len());
         for d in &globaldefs {
-            global_ofs_map.entry(string_in(&strings, d.s_name).to_string()).or_insert(d.ofs);
+            global_ofs_map.entry(string_in(&strings, d.s_name).into()).or_insert(d.ofs);
         }
 
         Ok(Progs {
@@ -417,7 +420,7 @@ impl Progs {
 
     /// Disassemble one function to text.
     pub fn disassemble_function(&self, idx: usize) -> String {
-        use std::fmt::Write as _;
+        use core::fmt::Write as _;
         let mut out = String::new();
         let Some(f) = self.functions.get(idx) else {
             return format!("<no function {idx}>\n");
@@ -462,7 +465,7 @@ pub fn string_in(heap: &[u8], s: i32) -> &str {
     }
     let start = s as usize;
     let end = heap[start..].iter().position(|&b| b == 0).map(|p| start + p).unwrap_or(heap.len());
-    std::str::from_utf8(&heap[start..end]).unwrap_or("")
+    core::str::from_utf8(&heap[start..end]).unwrap_or("")
 }
 
 #[cfg(test)]

@@ -4,6 +4,9 @@
 //! Source: `WinQuake/console.c` — `Con_Print`, `Con_DrawInput`, `Con_DrawConsole`,
 //! `Con_DrawNotify`; `WinQuake/keys.c` — `Key_Console`, the line editing.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::draw::{Screen2d, draw_char_scaled, draw_string_scaled, fill_rect, screen_2d};
 use crate::keys::{
     K_BACKSPACE, K_DOWNARROW, K_END, K_ENTER, K_HOME, K_LEFTARROW, K_MWHEELDOWN, K_MWHEELUP, K_PGDN, K_PGUP, K_TAB,
@@ -11,7 +14,7 @@ use crate::keys::{
 };
 use crate::menu::realtime_blink_bit;
 use crate::render::Image;
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 
 /// Draw the notify lines (`bprint`/`sprint`, Con_DrawNotify): stacked from
 /// row `top` of the [`screen_2d`] screen, each character at `(x+1)<<3`. id's
@@ -194,7 +197,7 @@ impl ConNotify {
 
     /// The text printed since the last call, for the console scrollback.
     pub fn take_printed(&mut self) -> String {
-        std::mem::take(&mut self.printed)
+        core::mem::take(&mut self.printed)
     }
 
     /// `Con_DrawNotify`'s lines at clock `now`, top to bottom: the last
@@ -270,7 +273,7 @@ pub struct Console {
     /// Scrollback history, oldest first: the `con->text` rows [`Console::print`]
     /// lays text into, at most [`Console::totallines`] of them; pushing past
     /// that drops the oldest line.
-    lines: std::collections::VecDeque<String>,
+    lines: alloc::collections::VecDeque<String>,
     /// `Con_Print`'s position in the last line.
     cursor: ConCursor,
     /// keys.c `key_lines`: the ring of command lines (the text after the `]`
@@ -308,7 +311,7 @@ impl Console {
     pub fn new() -> Console {
         Console {
             open: false,
-            lines: std::collections::VecDeque::new(),
+            lines: alloc::collections::VecDeque::new(),
             cursor: ConCursor::default(),
             key_lines: Default::default(),
             edit_line: 0,
@@ -567,7 +570,7 @@ impl Console {
     /// The text [`Console::print`] has laid into the scrollback since the last
     /// call, for the host to hand to the notify lines ([`ConNotify::lay`]).
     pub fn take_unnotified(&mut self) -> String {
-        std::mem::take(&mut self.unnotified)
+        core::mem::take(&mut self.unnotified)
     }
 
     /// The current number of scrollback lines (for tests / host inspection).
@@ -621,37 +624,47 @@ fn draw_console_background(
         fill_rect(image, 0, 0, image.w as i64, rows as i64, 0);
         return;
     };
-    let mut data = pic.data[..320 * 200].to_vec();
-    if let Some(cc) = conchars.filter(|c| c.width == 128 && c.height == 128 && c.data.len() >= 128 * 128) {
-        let dest = 320 - 43 + 320 * 186;
-        for (i, ch) in CON_VERSION.bytes().enumerate() {
-            let (row, col) = ((ch >> 4) as usize, (ch & 15) as usize);
-            let src = (row << 10) + (col << 3);
-            for line in 0..8 {
-                for x in 0..8 {
-                    let t = cc.data[src + line * 128 + x];
-                    if t != 0 {
-                        data[dest + (i << 3) + line * 320 + x] = 0x60u8.wrapping_add(t);
-                    }
-                }
-            }
-        }
-    }
-    // The conback column of every 2-D screen column (memcpy at 320 wide, else
-    // `fstep = 320*0x10000/vid.conwidth` stepping from 0).
-    let fstep = (320i64 << 16) / sc.w.max(1) as i64;
-    let src_col: Vec<usize> = (0..sc.w as i64).map(|x| (((x * fstep) >> 16) as usize).min(319)).collect();
+    // Most screens use the original pic directly. Only the eight stamped rows
+    // need a scratch line, and a native 320-wide blit needs no column map.
+    let conchars = conchars.filter(|c| c.width == 128 && c.height == 128 && c.data.len() >= 128 * 128);
     let inv = 1.0 / sc.scale;
-    let cols: Vec<usize> =
-        (0..image.w).map(|px| src_col[((px as f32 * inv) as usize).min(src_col.len() - 1)]).collect();
+    let cols: Option<Vec<u16>> = (image.w != 320 || sc.scale != 1.0).then(|| {
+        let width = sc.w.max(1) as i64;
+        let fstep = (320i64 << 16) / width;
+        (0..image.w)
+            .map(|px| {
+                let x = ((px as f32 * inv) as i64).min(width - 1);
+                ((x * fstep) >> 16).min(319) as u16
+            })
+            .collect()
+    });
     let height = sc.h.max(1) as i64;
+    let mut stamped = [0; 320];
     for py in 0..rows {
         let y = ((py as f32 * inv) as i64).min(lines as i64 - 1);
         let v = (((height - lines as i64 + y) * 200 / height).clamp(0, 199)) as usize;
-        let srow = &data[v * 320..v * 320 + 320];
+        let mut srow = &pic.data[v * 320..v * 320 + 320];
+        if let Some(cc) = conchars.filter(|_| (186..194).contains(&v)) {
+            stamped.copy_from_slice(srow);
+            for (i, ch) in CON_VERSION.bytes().enumerate() {
+                let (row, col) = ((ch >> 4) as usize, (ch & 15) as usize);
+                let src = (row << 10) + (col << 3) + (v - 186) * 128;
+                for x in 0..8 {
+                    let t = cc.data[src + x];
+                    if t != 0 {
+                        stamped[320 - 43 + (i << 3) + x] = 0x60u8.wrapping_add(t);
+                    }
+                }
+            }
+            srow = &stamped;
+        }
         let row = &mut image.pixels[py * image.w..(py + 1) * image.w];
-        for (out, &sx) in row.iter_mut().zip(&cols) {
-            *out = srow[sx];
+        if let Some(cols) = &cols {
+            for (out, &sx) in row.iter_mut().zip(cols) {
+                *out = srow[usize::from(sx)];
+            }
+        } else {
+            row.copy_from_slice(srow);
         }
     }
 }
@@ -728,7 +741,7 @@ pub fn draw_console(
     // Con_DrawInput: only while typing is possible (`key_dest ==
     // key_console`, or the console forced up).
     if console.open || console.forced_up {
-        let mut text: Vec<u8> = std::iter::once(b']').chain(console.input().chars().map(|c| c as u32 as u8)).collect();
+        let mut text: Vec<u8> = core::iter::once(b']').chain(console.input().chars().map(|c| c as u32 as u8)).collect();
         let linepos = text.len();
         text.push(console_cursor_glyph(realtime));
         let start = if linepos >= linewidth { 1 + linepos - linewidth } else { 0 };
@@ -1170,6 +1183,29 @@ mod tests {
         draw_console(&mut img2, &c, Some(&conback), Some(&cc), 0.0);
         assert_eq!(img2.pixels[84 * 320 + 8], 5, "no input line once closed");
         assert_eq!(img2.pixels[76 * 320 + 8], 3, "the text still shows");
+    }
+
+    #[test]
+    fn background_sampling_preserves_stamp_at_native_and_scaled_widths() {
+        let mut pic = solid_pic(320, 200, 0);
+        for (i, t) in pic.data.iter_mut().enumerate() {
+            *t = ((i % 320 + i / 320) % 97) as u8;
+        }
+        let cc = solid_pic(128, 128, 5);
+        for (width, scale) in [(320, 1), (240, 1), (427, 1), (320, 2)] {
+            let sc = Screen2d { w: width, h: 200, scale: scale as f32 };
+            let mut image = Image::new((width * scale) as usize, (200 * scale) as usize, 0);
+            draw_console_background(&mut image, sc, 200, Some(&pic), Some(&cc));
+            let step = (320 << 16) / width as usize;
+            for (py, row) in image.pixels.chunks_exact(image.w).enumerate() {
+                let y = py / scale as usize;
+                for (px, &value) in row.iter().enumerate() {
+                    let x = ((px / scale as usize) * step) >> 16;
+                    let stamped = (186..194).contains(&y) && (277..277 + 8 * CON_VERSION.len()).contains(&x);
+                    assert_eq!(value, if stamped { 0x65 } else { pic.data[y * 320 + x] });
+                }
+            }
+        }
     }
 
     #[test]

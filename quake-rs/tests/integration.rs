@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod support;
+
 use quake_rs::bsp::Bsp;
 use quake_rs::crc;
 use quake_rs::pak::Pak;
@@ -119,7 +121,7 @@ fn pak_open_from_disk_round_trips() {
     let path = temp_path("pak_disk");
     std::fs::write(&path, &img).unwrap();
 
-    let pak = Pak::open(&path).expect("open pak");
+    let pak = support::open_pak(&path);
     assert_eq!(pak.entries().len(), 2);
     assert!(pak.find("progs/hello.txt").is_some());
     assert!(pak.find("does/not/exist").is_none());
@@ -174,7 +176,7 @@ fn assets_packed_in_a_pak_load_end_to_end() {
 
     let path = temp_path("pak_assets");
     std::fs::write(&path, &img).unwrap();
-    let pak = Pak::open(&path).unwrap();
+    let pak = support::open_pak(&path);
 
     // Pull the map out of the pak and parse it.
     let raw_map = pak.read_file("maps/start.bsp").unwrap().unwrap();

@@ -41,7 +41,10 @@
 //! 20–40 and 180–240 in Firefox (the review of the bakes, 2026-10-03) —
 //! against milliseconds of pixels at the sizes where threads pay.
 
-use std::ops::Range;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+use core::ops::Range;
+#[cfg(feature = "std")]
 use std::sync::{Mutex, PoisonError};
 
 /// Rows `y0..` of a `w`-wide view: their pixels and their 16-bit `1/z`,
@@ -58,6 +61,12 @@ pub(super) struct Band<'a> {
 }
 
 impl<'a> Band<'a> {
+    /// World spans from the active-edge list are already mutually visible.
+    /// No entity pass may consume this band.
+    pub(super) fn opaque(w: usize, pixels: &'a mut [u8]) -> Band<'a> {
+        Band { w, y0: 0, pixels, stride: w, x0: 0, z: &mut [] }
+    }
+
     /// The whole of a `w`-wide view as one band: its pixels (palette indices)
     /// and its `1/z` `z`, row after row.
     pub(super) fn whole(w: usize, pixels: &'a mut [u8], z: &'a mut [i16]) -> Band<'a> {
@@ -95,7 +104,7 @@ impl<'a> Band<'a> {
     /// The view rows this band holds.
     #[inline]
     pub(super) fn rows(&self) -> Range<usize> {
-        self.y0..self.y0 + self.z.len() / self.w.max(1)
+        self.y0..self.y0 + self.pixels.len() / self.stride.max(1)
     }
 
     /// The view-linear pixel indices (`v * w + u`) this band holds.
@@ -111,11 +120,12 @@ impl<'a> Band<'a> {
     pub(super) fn span(&mut self, u: usize, v: usize, n: usize) -> Option<(&mut [u8], &mut [i16])> {
         let row = v.checked_sub(self.y0)?;
         let z = row * self.w + u;
-        if z + n > self.z.len() || u + n > self.w {
+        if u + n > self.w {
             return None;
         }
         let p = row * self.stride + self.x0 + u;
-        Some((self.pixels.get_mut(p..p + n)?, &mut self.z[z..z + n]))
+        let depths = if self.z.is_empty() { &mut [][..] } else { self.z.get_mut(z..z + n)? };
+        Some((self.pixels.get_mut(p..p + n)?, depths))
     }
 
     /// The pixel and `1/z` at view-linear index `idx` (`v * w + u`), if the
@@ -143,6 +153,7 @@ impl Default for Workers {
 
 /// Bands per thread: more bands than threads, handed out as threads come
 /// free, so a band that is all gun or all sky does not hold the frame up.
+#[cfg(feature = "std")]
 const BANDS_PER_THREAD: usize = 4;
 
 /// One view of a frame as [`Workers::run`] draws it: a `w x h` rectangle
@@ -175,6 +186,7 @@ impl Target<'_> {
 /// A run of the frame's rows and the views' bands in it: what one thread
 /// takes from the queue. The views of a strip lie side by side on the same
 /// rows, so one thread draws them one after the other.
+#[cfg(feature = "std")]
 struct Strip<'a> {
     rows: &'a mut [u8],
     parts: Vec<Part<'a>>,
@@ -182,6 +194,7 @@ struct Strip<'a> {
 
 /// One view's band in a [`Strip`]: which view (its place in the targets),
 /// where it lies, and the band's `1/z`.
+#[cfg(feature = "std")]
 struct Part<'a> {
     view: usize,
     w: usize,
@@ -197,6 +210,7 @@ struct Part<'a> {
 /// side. A target that does not fit the rows is left out. (The targets
 /// share no pixel, [`Target::bands_with`]: of two that did, a strip's
 /// thread would draw one and then the other.)
+#[cfg(feature = "std")]
 fn strips<'a>(mut rows: &'a mut [u8], stride: usize, targets: Vec<Target<'a>>, band_rows: usize) -> Vec<Strip<'a>> {
     let (stride, band_rows) = (stride.max(1), band_rows.max(1));
     let height = rows.len() / stride;
@@ -242,7 +256,8 @@ fn strips<'a>(mut rows: &'a mut [u8], stride: usize, targets: Vec<Target<'a>>, b
 impl Workers {
     /// `threads` workers (at least 1).
     pub(super) fn new(threads: usize) -> Workers {
-        Workers { threads: threads.max(1) }
+        let threads = if cfg!(feature = "std") { threads.max(1) } else { 1 };
+        Workers { threads }
     }
 
     pub(super) fn threads(self) -> usize {
@@ -262,6 +277,7 @@ impl Workers {
     /// say) only leaves its share to the others: the frame is drawn
     /// whatever the count. The targets share no pixel
     /// ([`Target::bands_with`]).
+    #[cfg(feature = "std")]
     pub(super) fn run<T, I, D>(self, rows: &mut [u8], stride: usize, targets: Vec<Target>, start: I, draw: D) -> Vec<T>
     where
         T: Send,
@@ -273,14 +289,7 @@ impl Workers {
         let total = targets.iter().map(|t| t.y0 + t.h).max().unwrap_or(0) - top;
         let threads = self.threads.min(total.max(1));
         if threads <= 1 {
-            let mut t = start();
-            let height = rows.len() / stride.max(1);
-            // (A view that does not fit is left out, as `strips` leaves it.)
-            for (view, target) in targets.into_iter().enumerate().filter(|(_, t)| t.fits(stride, height)) {
-                let Target { w, h, x0, y0, z } = target;
-                draw(view, &mut Band::placed(w, &mut rows[y0 * stride..(y0 + h) * stride], stride, x0, z), &mut t);
-            }
-            return vec![t];
+            return vec![Self::serial(rows, stride, targets, start, draw)];
         }
         let band_rows = total.div_ceil(threads * BANDS_PER_THREAD);
         let queue = Mutex::new(strips(rows, stride, targets, band_rows).into_iter());
@@ -303,6 +312,44 @@ impl Workers {
             out
         })
     }
+
+    // Embedded builds return the sole worker's stats inline, with no queue,
+    // worker allocation, mutex, or Send/Sync requirement on the scene.
+    #[cfg(not(feature = "std"))]
+    pub(super) fn run<T>(
+        self,
+        rows: &mut [u8],
+        stride: usize,
+        targets: Vec<Target>,
+        start: impl FnOnce() -> T,
+        draw: impl FnMut(usize, &mut Band, &mut T),
+    ) -> [T; 1] {
+        [Self::serial(rows, stride, targets, start, draw)]
+    }
+
+    fn serial<T>(
+        rows: &mut [u8],
+        stride: usize,
+        targets: Vec<Target>,
+        start: impl FnOnce() -> T,
+        mut draw: impl FnMut(usize, &mut Band, &mut T),
+    ) -> T {
+        let mut t = start();
+        let height = rows.len() / stride.max(1);
+        for (view, target) in targets.into_iter().enumerate().filter(|(_, t)| t.fits(stride, height)) {
+            let Target { w, h, x0, y0, z } = target;
+            draw(view, &mut Band::placed(w, &mut rows[y0 * stride..(y0 + h) * stride], stride, x0, z), &mut t);
+        }
+        t
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) fn for_rows<D, F>(_: usize, _: usize, dst: &mut [D], _: usize, f: F)
+where
+    F: Fn(usize, &mut [D]),
+{
+    f(0, dst);
 }
 
 /// Run `f` on runs of rows of `dst` — `dst_row` elements a row, `rows` rows
@@ -310,6 +357,7 @@ impl Workers {
 /// per-row maps that end a frame (the RGBA pack, the view's copy into the
 /// screen, the underwater warp), each output row a function of its place
 /// alone, so any split gives the same bytes. `f` gets the run's first row.
+#[cfg(feature = "std")]
 pub(crate) fn for_rows<D, F>(threads: usize, rows: usize, dst: &mut [D], dst_row: usize, f: F)
 where
     D: Send,
@@ -468,7 +516,7 @@ mod tests {
             );
             assert!(pixels.iter().all(|&p| p == 1), "{threads} threads");
             assert_eq!(counts.iter().sum::<usize>(), h);
-            assert_eq!(counts.len(), threads.min(h));
+            assert_eq!(counts.len(), Workers::new(threads).threads().min(h));
         }
     }
 

@@ -39,8 +39,11 @@
 //! the mission packs' re-release end-of-game credits roll should show
 //! (`pending_menu_credits`), and whether a QuakeC error ended the game
 //! ([`Walk::host_error`]). A
-//! platform may install frame timers ([`set_lap_hook`]) and a hook on the
-//! finished 3-D view ([`set_view_hook`]); none is installed by default.
+//! platform may install frame timers (`set_lap_hook`) and a hook on the
+//! finished 3-D view (`set_view_hook`); none is installed by default.
+
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 pub mod cl_demo;
 pub mod cl_input;
@@ -54,8 +57,9 @@ pub mod lerpmove;
 pub mod nailbarrels;
 pub mod view;
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use crate::collections::HashMap;
+#[cfg(feature = "std")]
+use core::cell::Cell;
 
 use crate::bsp::{Bsp, NUM_AMBIENTS};
 use crate::cd_audio::CdCall;
@@ -70,6 +74,7 @@ use crate::server::{Server, SoundEvent, StaticSound, wire_angle};
 use crate::stepping::{Stepping, Tick72};
 use crate::tent::{BeamSegment, Beams};
 use crate::wad::Qpic;
+use alloc::rc::Rc;
 use cl_input::{KeyMove, clamp_pitch};
 use lerpmodels::{FrameLerps, LerpModels};
 use lerpmove::{LerpMove, StepGlides};
@@ -84,9 +89,8 @@ use nailbarrels::{NailBarrels, NailLaunches};
 /// and the sound queue surfaces the events they fire.
 pub struct Walk {
     pub server: Server,
-    /// A second copy of the map BSP for rendering (the server owns its own copy
-    /// inside the world host).
-    pub bsp: Bsp,
+    /// Immutable geometry and textures shared with the collision world.
+    pub bsp: Rc<Bsp>,
     /// The renderer drawing `bsp` (begun on it: `R_NewMap` whenever `bsp`
     /// changes), with its caches, z-buffer and video cvars.
     pub renderer: render::Renderer,
@@ -626,7 +630,7 @@ pub fn assemble_walk(
     server: Server,
     player: i32,
     entry_parms: [f32; crate::server::NUM_SPAWN_PARMS],
-    bsp: Bsp,
+    bsp: impl Into<Rc<Bsp>>,
     yaw: f32,
     pitch: f32,
 ) -> Option<Walk> {
@@ -647,6 +651,7 @@ pub fn assemble_walk(
     // CL_ClearState + the signon's clientdata: what the player spawns with,
     // unflashed (`view::stamp_item_gettime`).
     let cl_items = cl_main::server_items(&server, player);
+    let bsp = bsp.into();
     let mut renderer = render::Renderer::new();
     renderer.begin_map(&bsp);
     Some(Walk {
@@ -930,6 +935,7 @@ pub enum Phase {
     Pack,
 }
 
+#[cfg(feature = "std")]
 thread_local! {
     /// The frame timer [`lap`] calls, if a platform installed one.
     static LAP_HOOK: Cell<Option<fn(Phase)>> = const { Cell::new(None) };
@@ -937,19 +943,24 @@ thread_local! {
 
 /// Install (or clear) the frame timer [`lap`] hands each phase boundary to.
 /// None is installed by default: the game never times itself.
+#[cfg(feature = "std")]
 pub fn set_lap_hook(hook: Option<fn(Phase)>) {
     LAP_HOOK.with(|c| c.set(hook));
 }
 
 /// A phase boundary: the time since the previous lap belongs to `phase`.
-/// Calls the installed timer ([`set_lap_hook`]); without one, a no-op.
+/// Calls the installed timer (`set_lap_hook`); without one, a no-op.
 #[inline]
 pub fn lap(phase: Phase) {
+    #[cfg(not(feature = "std"))]
+    let _ = phase;
+    #[cfg(feature = "std")]
     if let Some(hook) = LAP_HOOK.with(Cell::get) {
         hook(phase);
     }
 }
 
+#[cfg(feature = "std")]
 thread_local! {
     /// The hook [`view_hook`] runs the finished 3-D view through, if any.
     static VIEW_HOOK: Cell<Option<ViewHook>> = const { Cell::new(None) };
@@ -957,13 +968,14 @@ thread_local! {
 
 /// A harness's last word on the finished 3-D view of a live frame — the
 /// screen and the view's rectangle on it — before the 2-D layer is drawn over
-/// it (see [`set_view_hook`]).
+/// it (see `set_view_hook`).
 pub type ViewHook = fn(&mut render::Image, render::ViewRect);
 
 /// Install (or clear) the [`ViewHook`]: the 2-D oracle harness (quake-wasm's
 /// `oracle_screen`) paints the view one palette index, as the C oracle's
 /// `oracle_blank` fills `scr_vrect`, so a shot measures the 2-D layer alone.
 /// None is installed by default.
+#[cfg(feature = "std")]
 pub fn set_view_hook(hook: Option<ViewHook>) {
     VIEW_HOOK.with(|c| c.set(hook));
 }
@@ -972,6 +984,9 @@ pub fn set_view_hook(hook: Option<ViewHook>) {
 /// (unchanged without one).
 #[inline]
 pub fn view_hook(screen: &mut render::Image, vrect: render::ViewRect) {
+    #[cfg(not(feature = "std"))]
+    let _ = (screen, vrect);
+    #[cfg(feature = "std")]
     if let Some(hook) = VIEW_HOOK.with(Cell::get) {
         hook(screen, vrect);
     }

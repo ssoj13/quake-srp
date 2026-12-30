@@ -11,7 +11,9 @@
 //! face's index in that model's bsp. Debugging only: nothing is recorded
 //! unless [`Renderer::set_stages`](crate::render::Renderer::set_stages) asked.
 
-use std::fmt::Write as _;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+use core::fmt::Write as _;
 
 use super::super::raster::SurfGrads;
 use super::super::sky::sky_time;
@@ -50,7 +52,7 @@ impl EdgeState {
         st.ids = self.surfs.iter().enumerate().map(|(si, s)| self.surface_name(si, s.ent, s.face, ents)).collect();
         st.eyes = self.surfs.iter().map(|s| gview.transform(sub(self.r_origin, ents[s.ent as usize].origin))).collect();
         let name = |s: u32| if s == 0 { "-" } else { st.ids[s as usize].as_str() };
-        let mut text = std::mem::take(&mut st.text);
+        let mut text = core::mem::take(&mut st.text);
         for (v, &head) in self.newedges.iter().enumerate() {
             let mut e = head;
             while e != NONE {
@@ -173,6 +175,7 @@ impl EdgeState {
 #[cfg(test)]
 mod tests {
     use crate::render::{Camera, Renderer, Scene, demo_room};
+    use alloc::vec::Vec;
 
     /// A frame's stages: one frame record, and spans that cover every pixel
     /// of the view exactly once, each naming a surface that has its record;

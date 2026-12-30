@@ -9,6 +9,8 @@
 use super::raster::{PolyGrads, ScreenProj};
 use crate::bsp::Bsp;
 use crate::math::{PITCH, ROLL, Vec3, YAW, concat_rotations, dot};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 /// A face's [`PolyGrads`] from its plane (`bsp.planes[face.planenum]`, not
 /// side-flipped: flipping the normal and the distance together changes
@@ -79,7 +81,7 @@ pub(super) const IDENTITY_ROTATION: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0,
 /// id's `double` promotion of `M_PI` through the angle-to-radians multiply.
 #[must_use]
 pub(super) fn entity_rotation_matrix(angles: Vec3) -> [[f32; 3]; 3] {
-    let factor = std::f64::consts::PI * 2.0 / 360.0;
+    let factor = core::f64::consts::PI * 2.0 / 360.0;
 
     // yaw: rotation about Z.
     let angle = f64::from(angles[YAW]) * factor;

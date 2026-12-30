@@ -16,6 +16,8 @@ use super::sv_world::{link_edict, sv_move, touch_triggers};
 use super::{CONTENTS_EMPTY, CONTENTS_SOLID, EntFlags};
 use crate::Result;
 use crate::math::{Vec3, add as v_add};
+#[cfg(not(any(feature = "std", test)))]
+use crate::prelude::FloatExt;
 use crate::vm::Vm;
 use crate::world;
 
@@ -272,7 +274,7 @@ pub fn sv_step_direction(vm: &mut Vm, ent: i32, yaw: f32, dist: f32) -> bool {
     let _ = bi_changeyaw(vm);
     vm.set_glob_int(vm.go().self_, oldself);
 
-    let rad = yaw * std::f32::consts::PI / 180.0;
+    let rad = yaw * core::f32::consts::PI / 180.0;
     let mov: Vec3 = [rad.cos() * dist, rad.sin() * dist, 0.0];
 
     let oldorigin = vm.ent_vec(ent, vm.fo().origin);
@@ -356,7 +358,7 @@ pub fn sv_new_chase_dir(vm: &mut Vm, actor: i32, enemy: i32, dist: f32) {
 
     // Try the other directions; randomly (or when Y dominates) swap the axes.
     if (vm.rand().chase() & 3) & 1 != 0 || deltay.abs() > deltax.abs() {
-        std::mem::swap(&mut d1, &mut d2);
+        core::mem::swap(&mut d1, &mut d2);
     }
 
     if d1 != DI_NODIR && d1 != turnaround && sv_step_direction(vm, actor, d1, dist) {
@@ -468,7 +470,7 @@ pub(super) fn bi_walkmove(vm: &mut Vm) -> Result<()> {
         return Ok(());
     }
 
-    let rad = yaw * std::f32::consts::PI / 180.0;
+    let rad = yaw * core::f32::consts::PI / 180.0;
     let mov: Vec3 = [rad.cos() * dist, rad.sin() * dist, 0.0];
 
     // Save program state (self), because sv_movestep may run other progs.

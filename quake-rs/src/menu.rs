@@ -5,6 +5,9 @@
 //! Source: `WinQuake/menu.c` — the `M_*_Draw` / `M_*_Key` pairs, `M_Print`,
 //! `M_DrawSlider`, `bindnames`; the video list is `vid_win.c`'s `VID_MenuDraw`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::client::host::FrameCap;
 use crate::cvar::{self, PIXEL_SIZE_MAX};
 use crate::draw::{MENU_VIRT_W, blit_qpic_at, draw_char_scaled, draw_string_scaled, fade_screen, screen_2d};
@@ -432,7 +435,7 @@ impl SettingRow {
                 }
             }
             RowKind::Wheel => {
-                let binds = std::mem::take(&mut s.binds);
+                let binds = core::mem::take(&mut s.binds);
                 s.binds = if binds.wheel() == Wheel::Cycle { binds.without_wheel() } else { binds.with_wheel() };
             }
             RowKind::Page(_) => {}
@@ -1042,7 +1045,7 @@ impl Menu {
     /// The host plays each per `S_LocalSound` semantics (full volume, centred,
     /// no attenuation — see [`MenuSound`]).
     pub fn take_sounds(&mut self) -> Vec<MenuSound> {
-        std::mem::take(&mut self.sounds)
+        core::mem::take(&mut self.sounds)
     }
 
     /// Tell the menu whether a local single-player game is running — the
@@ -2910,7 +2913,7 @@ fn draw_multiplayer_screen(
 /// (`BOTTOM_RANGE`) from `bottom` — backwards for the rows from 128 on ("the
 /// artists made some backwards ranges").
 fn build_translation_table(top: usize, bottom: usize) -> [u8; 256] {
-    let mut t: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let mut t: [u8; 256] = core::array::from_fn(|i| i as u8);
     for j in 0..16 {
         t[TOP_RANGE + j] = if top < 128 { top + j } else { top + 15 - j } as u8;
         t[BOTTOM_RANGE + j] = if bottom < 128 { bottom + j } else { bottom + 15 - j } as u8;
@@ -3454,7 +3457,7 @@ mod tests {
         assert_eq!((t[16], t[31]), (48, 63), "shirt: row 3 forwards");
         assert_eq!((t[96], t[111]), (159, 144), "pants: row 9 (144) backwards");
         assert_eq!((t[15], t[32], t[95], t[112]), (15, 32, 95, 112));
-        assert_eq!(build_translation_table(16, 96), std::array::from_fn(|i| i as u8), "the skin's own rows");
+        assert_eq!(build_translation_table(16, 96), core::array::from_fn(|i| i as u8), "the skin's own rows");
     }
 
     /// M_Setup_Draw: the preview is menuplyr through the colours, at

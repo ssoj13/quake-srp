@@ -9,7 +9,10 @@
 //! Ported from Quake (GPLv2). Copyright (C) 1996-1997 Id Software, Inc.
 //! Source: `WinQuake/host_cmd.c`.
 
-use std::rc::Rc;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
+use alloc::rc::Rc;
 
 use crate::bsp::Bsp;
 use crate::cd_audio::CdCall;
@@ -169,14 +172,13 @@ pub fn build_walk_map(
     max_edicts: usize,
 ) -> Option<Walk> {
     let read = |n: &str| pak.read_file(n).ok().flatten();
-    let bsp = Bsp::parse(&read(map)?).ok()?;
-    let bsp_sim = Bsp::parse(&read(map)?).ok()?;
+    let bsp = Rc::new(Bsp::parse(&read(map)?).ok()?);
     let progs = Progs::parse(&read("progs.dat")?).ok()?;
 
     // A live server: spawn the map's entities, then connect the local player.
     // Pass the pak so external brush-model item boxes (b_*.bsp) collide + take
     // damage (the explosive box becomes shootable).
-    let mut server = Server::with_pak(bsp_sim, progs, Some(pak.clone())).ok()?;
+    let mut server = Server::with_pak(Rc::clone(&bsp), progs, Some(pak.clone())).ok()?;
     server.set_rand(Rc::clone(rand));
     // SV_SpawnServer sizing sv.edicts: before spawn_entities, like every
     // other setting a fresh server needs applied before it (skill, gravity).
@@ -259,16 +261,15 @@ pub fn try_changelevel(w: &mut Walk, next_map: &str, sound: &mut Vec<SoundCall>)
     // missed and the swap silently aborted — the start-hub episode-1 slipgate
     // (and every in-game changelevel) "did nothing".
     let map_file = if next_map.ends_with(".bsp") { next_map.to_string() } else { format!("maps/{next_map}.bsp") };
-    // Two BSP copies (one for the sim/collision world the server owns, one for
-    // rendering) plus a fresh progs.dat for the new server. Any failure aborts
+    // Share one map between collision and rendering. Any failure aborts
     // the swap, leaving the live level running.
     let Some(map_bytes) = read(&map_file) else { return };
-    let Ok(sim_bsp) = Bsp::parse(&map_bytes) else { return };
-    let Ok(render_bsp) = Bsp::parse(&map_bytes) else { return };
+    let Some(render_bsp) = Bsp::parse(&map_bytes).ok().map(Rc::new) else { return };
+    drop(map_bytes);
     let Some(progs_bytes) = read("progs.dat") else { return };
     let Ok(progs) = Progs::parse(&progs_bytes) else { return };
 
-    let Ok(mut ns) = Server::with_pak(sim_bsp, progs, Some(w.pak.clone())) else { return };
+    let Ok(mut ns) = Server::with_pak(Rc::clone(&render_bsp), progs, Some(w.pak.clone())) else { return };
     // The host session's random streams continue into the new level.
     ns.set_rand(Rc::clone(w.server.rand()));
     // SV_SpawnServer: world.model + the mapname global, before the entities load.
@@ -399,12 +400,12 @@ pub fn try_restart(w: &mut Walk, sound: &mut Vec<SoundCall>) {
     let skill = w.server.skill();
     let read = |n: &str| w.pak.read_file(n).ok().flatten();
     let Some(map_bytes) = read(&w.map_name) else { return };
-    let Ok(sim_bsp) = Bsp::parse(&map_bytes) else { return };
-    let Ok(render_bsp) = Bsp::parse(&map_bytes) else { return };
+    let Some(render_bsp) = Bsp::parse(&map_bytes).ok().map(Rc::new) else { return };
+    drop(map_bytes);
     let Some(progs_bytes) = read("progs.dat") else { return };
     let Ok(progs) = Progs::parse(&progs_bytes) else { return };
 
-    let Ok(mut ns) = Server::with_pak(sim_bsp, progs, Some(w.pak.clone())) else { return };
+    let Ok(mut ns) = Server::with_pak(Rc::clone(&render_bsp), progs, Some(w.pak.clone())) else { return };
     ns.set_rand(Rc::clone(w.server.rand()));
     // SV_SpawnServer: world.model + the mapname global, before the entities load.
     ns.set_map_name(&w.map_name);
@@ -500,16 +501,16 @@ pub fn build_walk_savegame(
     let read = |n: &str| pak.read_file(n).ok().flatten();
     let map = format!("maps/{}.bsp", sg.map_name);
     let map_bytes = read(&map).ok_or_else(couldnt)?;
-    let sim_bsp = Bsp::parse(&map_bytes).map_err(|_| couldnt())?;
-    let render_bsp = Bsp::parse(&map_bytes).map_err(|_| couldnt())?;
+    let render_bsp = Rc::new(Bsp::parse(&map_bytes).map_err(|_| couldnt())?);
+    drop(map_bytes);
     let progs_bytes = read("progs.dat").ok_or_else(couldnt)?;
     let progs = Progs::parse(&progs_bytes).map_err(|e| e.to_string())?;
 
     // The engine-side load: header -> SV_SpawnServer (map spawn functions DO
     // run, rebuilding precaches; see save.rs) -> lightstyles -> globals ->
     // edicts -> sv.time/spawn_parms. No entrance script, no signon settle.
-    let mut server =
-        Server::load_savegame(sim_bsp, progs, Some(pak.clone()), rand, text, max_edicts).map_err(|e| e.to_string())?;
+    let mut server = Server::load_savegame(Rc::clone(&render_bsp), progs, Some(pak.clone()), rand, text, max_edicts)
+        .map_err(|e| e.to_string())?;
     let player = server.player_edict().ok_or_else(|| "savegame has no player edict".to_string())?;
     // Host_Spawn_f names the client edict (`netname = host_client->name`) only
     // for a fresh spawn: a loaded game keeps the save's. Saves the port wrote

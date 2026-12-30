@@ -5,6 +5,9 @@
 //! `SCR_UpdateScreen`'s tile-cleared border, `SCR_DrawCenterString`,
 //! `SCR_ScreenShot_f`/`WritePCXfile`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::draw::{blit_qpic_at, draw_char_scaled, draw_string_scaled, draw_tile_clear, fill_rect, screen_2d};
 use crate::render::Image;
 
@@ -1307,7 +1310,7 @@ mod tests {
 
     #[test]
     fn write_pcx_is_a_128_byte_header_the_rle_lite_pixels_then_the_palette() {
-        let palette: [[u8; 3]; 256] = std::array::from_fn(|i| [i as u8, (2 * i) as u8, (3 * i) as u8]);
+        let palette: [[u8; 3]; 256] = core::array::from_fn(|i| [i as u8, (2 * i) as u8, (3 * i) as u8]);
         // 0x05 is a literal byte; 0xc3 and 0xff have their top two bits set, so
         // each becomes the C's "run of one": 0xc1 then the byte itself.
         let pixels = [0x05, 0xc3, 0x00, 0xff];

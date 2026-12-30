@@ -13,6 +13,9 @@
 //! `Sys_Error` (bad version, negative counts, `interval <= 0`) we return
 //! `Err(QError)`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::error::{QError, Result};
 use crate::read::Reader;
 

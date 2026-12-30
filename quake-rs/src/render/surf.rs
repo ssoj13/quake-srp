@@ -10,8 +10,16 @@ use super::stats::Profiler;
 use super::torch::FaceTorches;
 use crate::bsp::Bsp;
 use crate::math::Vec3;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+#[cfg(not(feature = "std"))]
+use alloc::sync::Arc;
+#[cfg(not(feature = "std"))]
+use core::cell::OnceCell;
+#[cfg(feature = "std")]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "std")]
+use std::sync::{Arc, OnceLock as OnceCell};
 
 /// Reconstruct a face's world-space polygon into `out`. Returns false if any
 /// index is out of range (the caller then skips the face). Mirrors the
@@ -204,6 +212,9 @@ struct SurfCacheEntry {
     /// Baked with dynamic light folded in (`cache->dlight`): never reused, so the
     /// first frame the light is gone rebuilds the block without it.
     dlight: bool,
+    // CLOCK reference bit. Shares the padding after dlight.
+    #[cfg(not(feature = "std"))]
+    reused: bool,
     /// Baked palette indices, `bw * bh`, row-major, shared with the frames that
     /// draw it (an `Arc`, so handing a block to a pass is a refcount bump).
     block: Arc<Vec<u8>>,
@@ -215,25 +226,90 @@ struct SurfCacheEntry {
     pending: Option<usize>,
 }
 
-/// The world's per-face caches, the [`Renderer`](super::Renderer)'s: each is
-/// indexed by the world's face number, sized by [`SurfaceCaches::begin_map`]
-/// (`R_NewMap`) and filled the first time a face is drawn.
-///
-/// - the face's polygon (`CalcSurfaceExtents`' vertices), built once: the
-///   world never moves;
-/// - its combined lightmap while its light styles hold still;
-/// - its lit surface blocks, one per mip level (`surface->cachespots[miplevel]`,
-///   `D_CacheSurface`).
-///
-/// The inline brush models share the world's faces, and so its caches; the
-/// external `b_*.bsp` boxes bypass them. Unlike id's fixed-size surface cache
-/// with its LRU rover (`D_SCAlloc`), nothing is evicted until the map changes:
-/// eviction only ever costs id a rebake, never a different pixel.
+#[cfg(feature = "std")]
+type CacheSlot = Option<SurfCacheEntry>;
+// Most faces do not need all four mips. Keep only a pointer per face/mip
+// until the corresponding surface actually appears on screen.
+#[cfg(not(feature = "std"))]
+type CacheSlot = Option<Box<SurfCacheEntry>>;
+
+#[cfg(not(feature = "std"))]
+const EXTERNAL_TEXELS: usize = 256 * 1024;
+#[cfg(not(feature = "std"))]
+const WORLD_TEXELS: usize = 1024 * 1024 - EXTERNAL_TEXELS;
+
+#[cfg(not(feature = "std"))]
+#[derive(Default)]
+struct TexelBudget {
+    resident: usize,
+    // One-shot brush models never compete with world cache entries.
+    external: usize,
+    // Includes queued world bakes and superseded surfaces
+    // that an earlier view in this frame may still reference.
+    charged: usize,
+    cursor: usize,
+    scans_left: usize,
+}
+
+#[cfg(not(feature = "std"))]
+impl TexelBudget {
+    fn begin_frame(&mut self, slots: usize) {
+        self.external = 0;
+        self.charged = self.resident;
+        // Continue from the cursor next frame. Bound sparse map scans to
+        // 16 KiB of slot pointers on a 32-bit target, regardless of map size.
+        self.scans_left = slots.min(4096);
+    }
+
+    fn reserve(&mut self, entries: &mut [[CacheSlot; NUM_MIPS]], bytes: usize, cacheable: bool) -> bool {
+        if !cacheable {
+            if bytes > EXTERNAL_TEXELS - self.external {
+                return false;
+            }
+            self.external += bytes;
+            return true;
+        }
+        if bytes > WORLD_TEXELS {
+            return false;
+        }
+        // One circular sweep at most per frame, only on pressure. A pending
+        // bake or a block held by a draw list is pinned until presentation.
+        while self.charged > WORLD_TEXELS - bytes {
+            if self.scans_left == 0 {
+                return false;
+            }
+            self.scans_left -= 1;
+            let index = self.cursor;
+            self.cursor = if index + 1 == entries.len() * NUM_MIPS { 0 } else { index + 1 };
+            let slot = &mut entries[index / NUM_MIPS][index % NUM_MIPS];
+            if let Some(e) = slot {
+                if e.reused {
+                    // A hit earns one pass, including hits late in the previous
+                    // frame that this draw list has not reached yet.
+                    e.reused = false;
+                } else if e.pending.is_none() && Arc::strong_count(&e.block) == 1 {
+                    self.charged -= e.block.len();
+                    self.resident -= e.block.len();
+                    *slot = None;
+                }
+            }
+        }
+        self.charged += bytes;
+        true
+    }
+}
+
+/// Per-face geometry, combined lightmaps and surface blocks for the world
+/// and its inline brush models. Desktop keeps all baked mip levels until
+/// the map changes. Embedded builds evict unreferenced blocks when the
+/// texel budget fills, then shade directly if all remaining blocks are in use.
 #[derive(Default)]
 pub(super) struct SurfaceCaches {
     geoms: Vec<Option<Vec<Vec3>>>,
     lights: Vec<Option<LightCacheEntry>>,
-    blocks: Vec<[Option<SurfCacheEntry>; NUM_MIPS]>,
+    blocks: Vec<[CacheSlot; NUM_MIPS]>,
+    #[cfg(not(feature = "std"))]
+    budget: TexelBudget,
     /// The (face, mip level) entries this frame's lookups left pending.
     pending: Vec<(usize, usize)>,
     /// What a pending block reads as until it is baked: nothing.
@@ -445,19 +521,28 @@ impl BakeJob<'_> {
 pub(super) struct Bakes<'a> {
     jobs: Vec<BakeJob<'a>>,
     /// The jobs' indices, the largest block first: the order they are taken in.
+    #[cfg(feature = "std")]
     order: Vec<usize>,
     /// How many of `order` have been taken.
+    #[cfg(feature = "std")]
     taken: AtomicUsize,
-    blocks: Vec<OnceLock<Arc<Vec<u8>>>>,
+    blocks: Vec<OnceCell<Arc<Vec<u8>>>>,
 }
 
 impl<'a> Bakes<'a> {
     /// The frame's `jobs`, none baked yet.
     pub(super) fn new(jobs: Vec<BakeJob<'a>>) -> Bakes<'a> {
-        let mut order: Vec<usize> = (0..jobs.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(jobs[i].texels()));
-        let blocks = jobs.iter().map(|_| OnceLock::new()).collect();
-        Bakes { jobs, order, taken: AtomicUsize::new(0), blocks }
+        let blocks = jobs.iter().map(|_| OnceCell::new()).collect();
+        #[cfg(feature = "std")]
+        {
+            let mut order: Vec<usize> = (0..jobs.len()).collect();
+            order.sort_by_key(|&i| core::cmp::Reverse(jobs[i].texels()));
+            Bakes { jobs, order, taken: AtomicUsize::new(0), blocks }
+        }
+        // A single worker bakes blocks on demand. It needs neither a
+        // sorted list of work nor an atomic job counter.
+        #[cfg(not(feature = "std"))]
+        Bakes { jobs, blocks }
     }
 
     /// Bake jobs, one at a time, until every one is taken: what each thread
@@ -465,6 +550,7 @@ impl<'a> Bakes<'a> {
     pub(super) fn work(&self) {
         // (A thread that finds none left has still counted one: the count
         // only ever passes the jobs by a thread's worth.)
+        #[cfg(feature = "std")]
         while let Some(&job) = self.order.get(self.taken.fetch_add(1, Ordering::Relaxed)) {
             self.block(job);
         }
@@ -533,6 +619,10 @@ impl SurfaceCaches {
         self.geoms.resize(n_faces, None);
         self.lights.clear();
         self.lights.resize(n_faces, None);
+        #[cfg(not(feature = "std"))]
+        {
+            self.budget = TexelBudget::default();
+        }
         self.blocks.clear();
         self.blocks.resize(n_faces, Default::default());
         self.pending.clear();
@@ -608,66 +698,75 @@ impl SurfaceCaches {
         // What a block to be baked reads as until then (cloned only on the
         // paths that bake or share a bake: a hit takes the cache's block).
         let unbaked = &self.unbaked;
-        let bake = |prof: &mut Profiler| -> usize {
-            prof.add(|s| s.surf_texels_baked += total as u64);
-            jobs.push(BakeJob {
-                lightmap: lm,
-                tex,
-                smax,
-                tmax,
-                texmins: texmins_i,
-                mip,
-                bw,
-                bh,
-                colormap: req.colormap,
-            });
-            jobs.len() - 1
-        };
-
-        // An external brush model's face (a `b_*.bsp` box): baked fresh every
-        // frame, never cached — its face numbers are its own bsp's. They are
-        // tiny (a 6-face box), so an unconditional bake is cheap.
-        let Some(slot) = req.slot else {
-            prof.add(|s| s.surf_bypass_baked += 1);
-            let job = bake(prof);
-            return Surface::Block(made(unbaked.clone()), Some(job));
-        };
-        let spot = self.blocks.get_mut(slot).map(|spots| &mut spots[mip as usize]);
-        if let Some(Some(e)) = spot.as_deref() {
+        #[cfg(not(feature = "std"))]
+        let mut charge = total;
+        if let Some(Some(e)) = req.slot.and_then(|i| self.blocks.get_mut(i)).map(|spots| &mut spots[mip as usize]) {
             let same = e.texture == req.texture
                 && e.n_styles == n_styles
                 && e.bw == bw
                 && e.bh == bh
                 && e.style_scales[..n_styles] == scales[..n_styles]
                 && req.torches.key_is(&e.torches);
-            // This frame's own ask for the same block: share its bake.
             if let (true, Some(job)) = (same && e.dlight == req.dlit, e.pending) {
                 prof.add(|s| s.surf_cache_hits += 1);
                 return Surface::Block(made(unbaked.clone()), Some(job));
             }
-            // HIT (`D_CacheSurface`): no dynamic light now or in the bake,
-            // same texture, same resolved style scales.
             if same && !req.dlit && !e.dlight && e.pending.is_none() {
                 prof.add(|s| s.surf_cache_hits += 1);
+                #[cfg(not(feature = "std"))]
+                {
+                    e.reused = true;
+                }
                 return Surface::Block(made(e.block.clone()), None);
             }
+            // Animation and lighting changes usually replace a block with
+            // another of exactly the same size. The old allocation is dropped
+            // before baking. Only a pending job or another view can keep it live.
+            #[cfg(not(feature = "std"))]
+            if e.pending.is_none() && e.block.len() == total && Arc::strong_count(&e.block) == 1 {
+                charge = 0;
+            }
         }
-        // MISS: a bake, its entry stored now (marked `dlight` when a light is
-        // folded in) and its block when the frame's bakes are done.
-        prof.add(|s| s.surf_baked += 1);
-        let job = bake(prof);
-        if let Some(e) = spot {
-            *e = Some(SurfCacheEntry {
+
+        #[cfg(not(feature = "std"))]
+        if !self.budget.reserve(&mut self.blocks, charge, req.slot.is_some()) {
+            return Surface::PerPixel(Some(lm));
+        }
+
+        let job = jobs.len();
+        jobs.push(BakeJob { lightmap: lm, tex, smax, tmax, texmins: texmins_i, mip, bw, bh, colormap: req.colormap });
+        prof.add(|s| {
+            s.surf_texels_baked += total as u64;
+            if req.slot.is_some() {
+                s.surf_baked += 1;
+            } else {
+                s.surf_bypass_baked += 1;
+            }
+        });
+        if let Some(slot) = req.slot.filter(|&slot| slot < self.blocks.len()) {
+            let spot = &mut self.blocks[slot][mip as usize];
+            let entry = SurfCacheEntry {
                 style_scales: scales,
                 n_styles,
                 torches: req.torches.key(),
                 texture: req.texture,
                 dlight: req.dlit,
+                #[cfg(not(feature = "std"))]
+                reused: false,
                 block: unbaked.clone(),
                 bw,
                 bh,
                 pending: Some(job),
-            });
+            };
+            #[cfg(not(feature = "std"))]
+            let entry = if let Some(mut old) = spot.take() {
+                self.budget.resident -= old.block.len();
+                *old = entry;
+                old
+            } else {
+                Box::new(entry)
+            };
+            *spot = Some(entry);
             self.pending.push((slot, mip as usize));
         }
         Surface::Block(made(unbaked.clone()), Some(job))
@@ -680,6 +779,10 @@ impl SurfaceCaches {
             if let Some(e) = self.blocks.get_mut(slot).and_then(|spots| spots[mip].as_mut()) {
                 if let Some(job) = e.pending.take() {
                     e.block = blocks[job].clone();
+                    #[cfg(not(feature = "std"))]
+                    {
+                        self.budget.resident += e.block.len();
+                    }
                 }
             }
         }
@@ -688,6 +791,8 @@ impl SurfaceCaches {
     /// A frame that ended before its bakes (it never does but by a panic)
     /// leaves no pending entry to the next: forget them.
     pub(super) fn begin_frame(&mut self) {
+        #[cfg(not(feature = "std"))]
+        self.budget.begin_frame(self.blocks.len() * NUM_MIPS);
         for (slot, mip) in self.pending.drain(..) {
             if let Some(spot) = self.blocks.get_mut(slot).map(|spots| &mut spots[mip]) {
                 if spot.as_ref().is_some_and(|e| e.pending.is_some()) {
@@ -830,7 +935,7 @@ impl Level<'_> {
         for v in 0..nv {
             // The texture row under each of the blocks' rows, once for the
             // whole row of blocks.
-            let trow: [usize; N] = std::array::from_fn(|i| (toffset + v * N + i) % tmax * smax);
+            let trow: [usize; N] = core::array::from_fn(|i| (toffset + v * N + i) % tmax * smax);
             for u in 0..nh {
                 // r_lightptr[0], r_lightptr[1], and the same one lightmap row down.
                 let mut lightleft = lux(u, v);
@@ -1368,6 +1473,7 @@ mod tests {
     /// dynamic light or not — a cold renderer's first frame shares bakes
     /// (its hits are the second copy's) and bakes each block it keeps once;
     /// on any thread count (when id's pak is here).
+    #[cfg(feature = "std")]
     #[test]
     fn a_face_two_entities_draw_is_baked_once() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");
@@ -1422,6 +1528,7 @@ mod tests {
     /// flickering, every lit block rebaked each frame), a rocket's light
     /// moving through them — is the same on 1 to 16 threads, frame after
     /// frame, and its bakes went to the threads (when id's pak is here).
+    #[cfg(feature = "std")]
     #[test]
     fn a_torch_lit_view_is_the_same_on_any_thread_count() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");
@@ -1517,12 +1624,15 @@ mod tests {
         assert!(Bakes::new(jobs()).finish() == want);
         // One thread takes them all, the largest first.
         let alone = Bakes::new(jobs());
+        #[cfg(feature = "std")]
         assert_eq!(alone.order[..2], [3, 4], "8 x 5 and 5 x 4 lightmap cells: 4 x 5 blocks of 16 first");
         alone.work();
+        #[cfg(feature = "std")]
         assert!(alone.blocks.iter().all(|b| b.get().is_some()));
         assert!(alone.block(2) == &want[2][..] && alone.block(8).is_empty());
         assert!(alone.finish() == want);
         // Several threads, some asking for blocks before the jobs are taken.
+        #[cfg(feature = "std")]
         for threads in [2, 3, 8] {
             let shared = Bakes::new(jobs());
             std::thread::scope(|s| {
@@ -1784,6 +1894,66 @@ mod tests {
             mips: [vec![11; 16 * 16], vec![21; 8 * 8], vec![31; 4 * 4]],
             anim: None,
         }
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[test]
+    fn embedded_budget_counts_pending_bakes_and_evicts_only_idle_blocks() {
+        let (cm, _) = ramp_colormap();
+        let mt = leveled_miptex();
+        let luxels = [128u8; 33 * 33];
+        let (_bsp, face, _) = one_face_bsp_zplane(128);
+        let styles = NEUTRAL_LIGHTSTYLE_SCALES;
+        let request = |slot| SurfaceRequest {
+            slot,
+            face: &face,
+            texture: 0,
+            mt: &mt,
+            lightmap: LightMap { luxels: Luxels::Static(&luxels), lmw: 33, lmh: 33, texmins: [0.0; 2] },
+            colormap: &cm,
+            light_styles: &styles,
+            torches: FaceTorches::NONE,
+            dlit: false,
+            mip: 0,
+        };
+        let mut cache = SurfaceCaches::default();
+        cache.begin_map(4);
+        let mut prof = Profiler::default();
+        let mut jobs = Vec::new();
+        cache.begin_frame();
+        for slot in [Some(0), Some(0), Some(1), Some(2)] {
+            assert!(matches!(cache.surface(request(slot), &mut jobs, &mut prof), Surface::Block(..)));
+        }
+        assert_eq!(jobs.len(), 3, "a repeated face reuses the pending job");
+        assert!(matches!(cache.surface(request(Some(3)), &mut jobs, &mut prof), Surface::PerPixel(Some(_))));
+        assert!(matches!(cache.surface(request(None), &mut jobs, &mut prof), Surface::Block(..)));
+        assert!(matches!(cache.surface(request(None), &mut jobs, &mut prof), Surface::PerPixel(Some(_))));
+        assert_eq!(jobs.len(), 4);
+        cache.baked(&Bakes::new(jobs).finish());
+        assert_eq!(cache.usage(), (3 * 512 * 512, 3));
+
+        // A light change replaces just that block even at the hard limit.
+        // The next sweep must still start at slot zero.
+        let mut relit = request(Some(2));
+        relit.dlit = true;
+        assert!(cache.surface_now(relit, &mut prof).is_some());
+        assert_eq!(cache.usage(), (3 * 512 * 512, 3));
+        assert_eq!(cache.budget.charged, WORLD_TEXELS);
+        assert_eq!(cache.budget.cursor, 0);
+        assert!(cache.blocks[2][0].as_ref().unwrap().dlight);
+
+        let pinned = cache.surface_now(request(Some(0)), &mut prof).unwrap();
+        let next = cache.surface_now(request(Some(3)), &mut prof).unwrap();
+        assert_eq!(cache.usage(), (3 * 512 * 512, 3));
+        assert!(cache.blocks[0][0].is_some() && cache.blocks[1][0].is_none());
+        assert!(cache.surface_now(request(None), &mut prof).is_some());
+        drop((pinned, next));
+        assert!(cache.surface_now(request(None), &mut prof).is_some());
+        assert_eq!(cache.usage(), (3 * 512 * 512, 3));
+        assert!(cache.surface_now(request(Some(1)), &mut prof).is_some());
+        assert_eq!(cache.usage(), (3 * 512 * 512, 3));
+        cache.begin_map(0);
+        assert_eq!(cache.budget.resident, 0);
     }
 
     /// `D_CacheSurface` at a mip level: the block is `extents >> miplevel` a side,

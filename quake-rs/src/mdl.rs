@@ -20,6 +20,9 @@
 //!   fixed point or scale `size`; this module decodes the raw on-disk values
 //!   faithfully and leaves any rendering-time transforms to a higher layer.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::error::{QError, Result};
 use crate::math::Vec3;
 use crate::read::Reader;
@@ -350,7 +353,7 @@ fn read_skin(r: &mut Reader, skinsize: usize) -> Result<Skin> {
             intervals.push(interval);
         }
         // numskins images of skinsize bytes.
-        let cap = if skinsize == 0 { 0 } else { capacity_hint(groupcount, r.remaining() / skinsize) };
+        let cap = r.remaining().checked_div(skinsize).map_or(0, |n| capacity_hint(groupcount, n));
         let mut group_frames = Vec::with_capacity(cap);
         for _ in 0..groupcount {
             group_frames.push(r.take(skinsize)?.to_vec());

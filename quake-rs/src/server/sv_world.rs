@@ -12,6 +12,8 @@
 
 use super::{CONTENTS_SOLID, EntFlags, Solid};
 use crate::math::{Vec3, add as v_add};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::vm::{EdictLeafs, HostTrace, Vm};
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,9 @@
 //! console when the key goes down, as `Key_Event` puts it in the command
 //! buffer.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 /// Quake key numbers (keys.h): printable ASCII is itself; the special keys take
 /// the 128+ block. Only the keys a browser page can sensibly deliver are named
 /// here; the bindings table spans the full `0..256` like the C `keybindings`.

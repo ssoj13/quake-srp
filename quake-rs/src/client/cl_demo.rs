@@ -12,6 +12,9 @@
 //! Ported from Quake (GPLv2). Copyright (C) 1996-1997 Id Software, Inc.
 //! Source: `WinQuake/cl_demo.c`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::bsp::Bsp;
 use crate::cd_audio::CdCall;
 use crate::demo::{EntSnapshot, parse_demo};
@@ -92,6 +95,58 @@ pub fn build_timedemo(pak: Pak, name: &str, sound: &mut Vec<SoundCall>) -> Optio
     build_demo_with(pak, name, sound, |bytes| crate::demo::parse_demo_timedemo(bytes).ok())
 }
 
+/// Replay one map from a recording with a bounded window of decoded messages.
+/// Drop the player when `at_end` reports true before loading another map.
+pub struct StreamingDemo {
+    bytes: Vec<u8>,
+    decoder: crate::demo::DemoDecoder,
+    play: DemoPlay,
+    eof: bool,
+}
+
+impl StreamingDemo {
+    pub fn open(pak: Pak, name: &str, sound: &mut Vec<SoundCall>) -> Option<Self> {
+        let bytes = pak.read_file(name).ok()??;
+        let mut decoder = crate::demo::DemoDecoder::new(&bytes).ok()?;
+        let first = decoder.next(&bytes).ok()??;
+        let demo = decoder.metadata(vec![first]);
+        let play = prepare_demo(pak, demo, sound)?;
+        Some(Self { bytes, decoder, play, eof: false })
+    }
+
+    pub fn playback(&self) -> &DemoPlay {
+        &self.play
+    }
+
+    pub fn at_end(&self) -> bool {
+        self.eof && self.play.at_end()
+    }
+
+    /// Keep the previous message for pause transitions, plus messages read
+    /// in this tick and one lookahead. Bound even a burst of equal timestamps.
+    pub fn frame(&mut self, dt: f32, menu_up: bool, vid: &Vid) -> crate::Result<ClientFrame> {
+        let d = &mut self.play;
+        let discard = d.idx.saturating_sub(1);
+        if discard > 0 {
+            d.demo.frames.drain(..discard);
+            d.idx -= discard;
+            d.last_spawned_idx = d.last_spawned_idx.map(|i| i - discard);
+        }
+        let target = d.time + f64::from(dt.max(0.0));
+        while !self.eof && d.demo.frames.len() < 16 {
+            let frames = &mut d.demo.frames;
+            if frames.len() >= d.idx + 2 && f64::from(frames[frames.len() - 2].time) >= target {
+                break;
+            }
+            match self.decoder.next(&self.bytes)? {
+                Some(frame) => frames.push(frame),
+                None => self.eof = true,
+            }
+        }
+        Ok(demo_frame(d, dt, menu_up, vid))
+    }
+}
+
 /// The shared load of [`build_demo`] / [`build_timedemo`]: `parse` turns the
 /// demo's bytes into its messages.
 fn build_demo_with(
@@ -102,6 +157,11 @@ fn build_demo_with(
 ) -> Option<DemoPlay> {
     let read = |n: &str| pak.read_file(n).ok().flatten();
     let demo = parse(&read(name)?)?;
+    prepare_demo(pak, demo, sound)
+}
+
+fn prepare_demo(pak: Pak, demo: crate::demo::Demo, sound: &mut Vec<SoundCall>) -> Option<DemoPlay> {
+    let read = |n: &str| pak.read_file(n).ok().flatten();
     let map = demo.map_name()?.to_string();
     let bsp = Bsp::parse(&read(&map)?).ok()?;
     let palette = render::parse_palette(&read("gfx/palette.lmp")?)?;
@@ -111,10 +171,10 @@ fn build_demo_with(
     let mut sprites: Vec<Option<crate::spr::Sprite>> = Vec::with_capacity(demo.model_precache.len());
     let mut colors = Vec::with_capacity(demo.model_precache.len());
     for name in &demo.model_precache {
-        if name.ends_with(".mdl") {
+        if cfg!(feature = "std") && name.ends_with(".mdl") {
             models.push(read(name).and_then(|b| Mdl::parse(&b).ok()));
             sprites.push(None);
-        } else if name.ends_with(".spr") {
+        } else if cfg!(feature = "std") && name.ends_with(".spr") {
             models.push(None);
             sprites.push(read(name).and_then(|b| crate::spr::Sprite::parse(&b).ok()));
         } else {
@@ -198,15 +258,9 @@ fn spawn_demo_frame_effects(d: &mut DemoPlay, idx: usize, time: f64, sound: &mut
     let Some(frame) = d.demo.frames.get(idx) else { return };
     // CL_ParseClientdata's item get-times.
     stamp_item_gettime(&mut d.cl_items, &mut d.item_gettime, frame.client.items, now);
-    // The frame borrows `d.demo`; copy the small effect records out so we can
-    // call &mut self spawn methods on `d.particles` without aliasing `d`.
-    let bursts = frame.particles.clone();
-    let tents = frame.temp_entities.clone();
+    // Only sound commands and the active centre print outlive this message.
     let sounds = frame.sounds.clone();
     let stops = frame.stop_sounds.clone();
-    let damage = frame.damage.clone();
-    let prints = frame.prints.clone();
-    let centerprints = frame.centerprints.clone();
     let bonus = frame.stufftext.iter().any(|t| stufftext_bonus_flash(t));
     let cdtrack = frame.cdtrack.map(|t| demo_cd_track(&d.demo, t));
     // svc_setpause: cl.paused against the message before.
@@ -214,7 +268,7 @@ fn spawn_demo_frame_effects(d: &mut DemoPlay, idx: usize, time: f64, sound: &mut
     let pause = (frame.paused != was_paused).then_some(frame.paused);
     let view_entity_origin = frame.view_entity_origin;
     let view_angles = frame.view_angles;
-    for b in &bursts {
+    for b in &frame.particles {
         // svc_particle is always R_RunParticleEffect (spawn_burst) in id's
         // CL_ParseParticleEffect — the net count==255 sentinel just means 1024
         // particles (the demo parser already maps it), NOT the rocket
@@ -227,7 +281,7 @@ fn spawn_demo_frame_effects(d: &mut DemoPlay, idx: usize, time: f64, sound: &mut
     // stream. Collected here and queued through the same path as the recorded
     // sounds below.
     let mut te_sounds: Vec<crate::server::SoundEvent> = Vec::new();
-    for ev in &tents {
+    for ev in &frame.temp_entities {
         // Beam types refresh the entity's beam slot (CL_ParseBeam) with the
         // frame's recorded server time; demo_frame expands the live beams into
         // bolt-model instances every render (CL_UpdateTEnts), exactly like the
@@ -273,7 +327,7 @@ fn spawn_demo_frame_effects(d: &mut DemoPlay, idx: usize, time: f64, sound: &mut
     }
     // svc_damage (V_ParseDamage, view.c): bump the damage cshift and compute
     // the directional view kick from the recorded attack origin.
-    for dmg in &damage {
+    for dmg in &frame.damage {
         let pd = parse_damage(dmg.armor, dmg.blood, dmg.from, view_entity_origin, view_angles);
         d.damage_blend = cshift_add(d.damage_blend, pd.percent);
         d.damage_color = pd.color;
@@ -290,10 +344,10 @@ fn spawn_demo_frame_effects(d: &mut DemoPlay, idx: usize, time: f64, sound: &mut
     // fragments on one console line), timed on the demo's recorded clock;
     // svc_centerprint replaces the current centered message (SCR_CenterPrint,
     // ~2 s).
-    for p in &prints {
+    for p in &frame.prints {
         d.notify.print(p, now);
     }
-    if let Some(text) = centerprints.into_iter().next_back() {
+    if let Some(text) = frame.centerprints.last().cloned() {
         d.centerprint = Some((text, now + 2.0));
     }
 }
@@ -472,6 +526,10 @@ pub struct DemoView {
     /// with its slot in the pool), as they stood before `CL_DecayLights` took
     /// the frame's time off them. Filled when the frame is drawn.
     pub dlights: Vec<(usize, DynamicLight)>,
+    // Cached bounds for deferred skin and pose decoding. None until the first
+    // off-camera sighting, infinity for effect-bearing or unknown models.
+    #[cfg(not(feature = "std"))]
+    model_radii: Vec<Option<f32>>,
 }
 
 /// `CL_LerpPoint`: how far the frame at `cl.time` (`*time`) lies between the
@@ -520,10 +578,9 @@ pub fn relink(e: &EntSnapshot, frac: f32, forcelink: bool) -> ([f32; 3], [f32; 3
     if forcelink {
         return (e.origin, e.angles);
     }
-    let delta: [f32; 3] = std::array::from_fn(|j| e.origin[j] - e.prev_origin[j]);
-    #[expect(clippy::manual_range_contains, reason = "id's `delta[j] > 100 || delta[j] < -100`")]
-    let f = if delta.iter().any(|&d| d > 100.0 || d < -100.0) { 1.0 } else { frac };
-    let origin = std::array::from_fn(|j| e.prev_origin[j] + f * delta[j]);
+    let delta: [f32; 3] = core::array::from_fn(|j| e.origin[j] - e.prev_origin[j]);
+    let f = if delta.iter().any(|&d| d.abs() > 100.0) { 1.0 } else { frac };
+    let origin = core::array::from_fn(|j| e.prev_origin[j] + f * delta[j]);
     (origin, lerp_angles(e.prev_angles, e.angles, f))
 }
 
@@ -531,7 +588,7 @@ pub fn relink(e: &EntSnapshot, frac: f32, forcelink: bool) -> ([f32; 3], [f32; 3
 /// camera's): each axis turns the short way round, its difference folded
 /// into -180..180 before the fraction.
 fn lerp_angles(from: [f32; 3], to: [f32; 3], frac: f32) -> [f32; 3] {
-    std::array::from_fn(|j| {
+    core::array::from_fn(|j| {
         let mut d = to[j] - from[j];
         if d > 180.0 {
             d -= 360.0;
@@ -540,6 +597,129 @@ fn lerp_angles(from: [f32; 3], to: [f32; 3], frac: f32) -> [f32; 3] {
         }
         from[j] + frac * d
     })
+}
+
+/// Read at most the fixed MDL header once per candidate. The quantized
+/// vertex cube encloses every pose even if the file's radius is inaccurate.
+/// Never delay effect-bearing models: relinking needs their flags off screen.
+#[cfg(not(feature = "std"))]
+fn deferred_radius(pak: &Pak, name: &str) -> Option<f32> {
+    use crate::mdl::{ALIAS_VERSION, IDPOLYHEADER, MdlHeader};
+    let (archive, entry) = pak.path().find_map(|p| p.find(name).map(|entry| (p, entry)))?;
+    if entry.filelen < MdlHeader::SIZE as i32 {
+        return None;
+    }
+    let mut header = entry.clone();
+    header.filelen = MdlHeader::SIZE as i32;
+    let bytes = archive.read_entry(&header).ok()?;
+    let word = |i: usize| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    if &bytes[..4] != IDPOLYHEADER || word(4) != ALIAS_VERSION || word(76) != 0 {
+        return None;
+    }
+    let mut squared = 0.0;
+    for axis in 0..3 {
+        let scale = f32::from_bits(word(8 + axis * 4) as u32);
+        let origin = f32::from_bits(word(20 + axis * 4) as u32);
+        let edge = origin.abs().max((origin + 255.0 * scale).abs());
+        squared += edge * edge;
+    }
+    Some(squared.sqrt())
+}
+
+/// The recorded snapshot already contains the server's visible entities.
+/// Resolve their models before relinking reads EF_ROTATE and trail flags.
+/// Release stale poses and skins first so a camera cut never needs both sets.
+#[cfg(not(feature = "std"))]
+fn sync_demo_models(d: &mut DemoPlay) {
+    let names = &d.demo.model_precache;
+    let frame = &d.demo.frames[d.idx];
+    // NetQuake uses byte indices. Keep the normal path allocation-free.
+    let mut small = [false; 256];
+    let mut large;
+    let wanted = if names.len() <= small.len() {
+        &mut small[..names.len()]
+    } else {
+        large = vec![false; names.len()];
+        &mut large[..]
+    };
+    let mut mark = |i: usize| {
+        if let Some(slot) = wanted.get_mut(i) {
+            *slot = true;
+        }
+    };
+    let client = &frame.client;
+    let v = &mut d.view;
+    v.model_radii.resize(names.len(), None);
+    // The eye can shift by 12 for stairs, 7 for bob and 1/32 per axis for
+    // the BSP nudge. Skip this shortcut for the idle sway and damage kick.
+    let eye = if let Some(cam) = d.camera {
+        Some((cam.pos, [-cam.pitch, cam.yaw, cam.roll]))
+    } else if frame.intermission == 0 && d.v_dmg_time <= 0.0 {
+        let pitch = v.view_angles[0] + client.punchangle[0];
+        let yaw = v.view_angles[1] + client.punchangle[1];
+        Some((v.view_origin, [pitch, yaw, 0.0]))
+    } else {
+        None
+    };
+    let plane = eye.map(|(pos, angles)| (pos, crate::math::angle_vectors_f32(angles).0));
+    for entity in &v.entities {
+        let i = entity.modelindex;
+        // Keep a resident model through a turn to avoid re-decoding it on
+        // every yaw reversal. Smooth animation needs invisible poses too.
+        if let Some((pos, forward)) = plane {
+            if (entity.num < 0 || d.lerpmodels != LerpModels::Smooth)
+                && d.models.get(i).is_some_and(Option::is_none)
+                && names.get(i).is_some_and(|name| name.ends_with(".mdl"))
+            {
+                let [x, y, z] = entity.origin;
+                let depth = (x - pos[0]) * forward[0] + (y - pos[1]) * forward[1] + (z - pos[2]) * forward[2];
+                if depth < -20.0 {
+                    let radius = v.model_radii[i]
+                        .get_or_insert_with(|| deferred_radius(&d.pak, &names[i]).unwrap_or(f32::INFINITY));
+                    if depth + *radius < -20.0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        mark(i);
+    }
+    if frame.intermission == 0 && d.draw_viewmodel && client.health > 0 && client.items & IT_INVISIBILITY == 0 {
+        mark(client.weapon_model.max(0) as usize);
+    }
+    // Beams persist beyond their temp-entity message and have no entity slot.
+    if d.beams.any_live(d.time as f32) {
+        for beam in [BeamModel::Bolt, BeamModel::Bolt2, BeamModel::Bolt3, BeamModel::Beam] {
+            if let Some(i) = names.iter().position(|name| name == beam.model_name()) {
+                mark(i);
+            }
+        }
+    }
+    for (i, &keep) in wanted.iter().enumerate() {
+        if !keep {
+            if let Some(slot) = d.models.get_mut(i) {
+                *slot = None;
+            }
+            if let Some(slot) = d.sprites.get_mut(i) {
+                *slot = None;
+            }
+        }
+    }
+    let read = |name: &str| d.pak.read_file(name).ok().flatten();
+    for (i, name) in names.iter().enumerate() {
+        if !wanted[i] {
+            continue;
+        }
+        if name.ends_with(".mdl") {
+            if let Some(slot) = d.models.get_mut(i).filter(|slot| slot.is_none()) {
+                *slot = read(name).and_then(|b| Mdl::parse(&b).ok());
+            }
+        } else if name.ends_with(".spr") {
+            if let Some(slot) = d.sprites.get_mut(i).filter(|slot| slot.is_none()) {
+                *slot = read(name).and_then(|b| crate::spr::Sprite::parse(&b).ok());
+            }
+        }
+    }
 }
 
 /// `CL_RelinkEntities` for demo playback (`cls.demoplayback`): the frame's
@@ -570,7 +750,7 @@ fn cl_relink_entities(d: &mut DemoPlay, frac: f32, first_read: usize, lerpmove: 
     let v = &mut d.view;
     v.time = d.time as f32;
     // "interpolate player info": a plain lerp, no teleport test.
-    v.velocity = std::array::from_fn(|i| f.prev_velocity[i] + frac * (f.client.velocity[i] - f.prev_velocity[i]));
+    v.velocity = core::array::from_fn(|i| f.prev_velocity[i] + frac * (f.client.velocity[i] - f.prev_velocity[i]));
     // cls.demoplayback: "interpolate the angles".
     v.view_angles = lerp_angles(f.prev_view_angles, f.view_angles, frac);
     let view_entity = EntSnapshot {
@@ -586,9 +766,6 @@ fn cl_relink_entities(d: &mut DemoPlay, frac: f32, first_read: usize, lerpmove: 
 
     // bobjrotate = anglemod(100*cl.time), the double product made a float.
     let bobjrotate = crate::math::anglemod((100.0 * d.time) as f32);
-    let rotates = |modelindex: usize| {
-        d.models.get(modelindex).and_then(Option::as_ref).is_some_and(|m| m.header.flags & crate::demo::EF_ROTATE != 0)
-    };
     let smooth = lerpmove == LerpMove::Smooth;
     v.entities.clear();
     for e in &f.entities {
@@ -602,17 +779,25 @@ fn cl_relink_entities(d: &mut DemoPlay, frac: f32, first_read: usize, lerpmove: 
         } else if e.num >= 0 {
             (drawn.origin, drawn.angles) = relink(e, frac, forced(e));
         }
-        // Rotate binary objects locally. (A static is never relinked in id's;
-        // no id1 static spins.)
-        if rotates(e.modelindex) {
-            drawn.angles[1] = bobjrotate;
-        }
         v.entities.push(drawn);
     }
+    let world_entities = v.entities.len();
     // EXTRA, not id (`DemoPlay::draw_player`): the recorded player's model,
     // where the view entity was relinked above.
     if let (true, Some(e)) = (d.draw_player, f.view_entity) {
         v.entities.push(EntSnapshot { origin: v.view_entity_origin, angles: v.view_entity_angles, ..e });
+    }
+    #[cfg(not(feature = "std"))]
+    sync_demo_models(d);
+    // Rotate binary objects locally, excluding the optional player model.
+    for e in &mut d.view.entities[..world_entities] {
+        if d.models
+            .get(e.modelindex)
+            .and_then(Option::as_ref)
+            .is_some_and(|m| m.header.flags & crate::demo::EF_ROTATE != 0)
+        {
+            e.angles[1] = bobjrotate;
+        }
     }
     if smooth {
         d.glides.end_frame();
@@ -644,7 +829,7 @@ fn render_demo_frame(
     let (render_w, render_h) = (vid.width, vid.height);
     // What moves — the clock, the POV, the entities — as the relink left it
     // (taken for the frame, so `d` stays free to mutate; put back at the end).
-    let mut v = std::mem::take(&mut d.view);
+    let mut v = core::mem::take(&mut d.view);
     let f = &d.demo.frames[d.idx];
 
     // CL_RelinkEntities' effects, entity by entity in the order of their
@@ -1262,6 +1447,44 @@ mod tests {
         mip: render::MipCvars::DEFAULT,
     };
 
+    #[test]
+    fn streaming_matches_full_playback_across_window_boundaries() {
+        // Protocol 15 signon with a single world and no sound precache.
+        let mut bytes = b"-1\n".to_vec();
+        let mut msg = b"\x0b\x0f\0\0\0\x01\0room\0maps/test.bsp\0\0\0".to_vec();
+        for i in 0..80 {
+            msg.push(7); // svc_time
+            msg.extend_from_slice(&(1.0 + i as f32 * 0.05).to_le_bytes());
+            msg.extend_from_slice(&[0x80, 1]); // entity update
+            if i == 79 {
+                msg.push(2); // svc_disconnect
+            }
+            bytes.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+            for angle in [0.0, i as f32 * 2.0, 0.0] {
+                bytes.extend_from_slice(&angle.to_le_bytes());
+            }
+            bytes.extend_from_slice(&msg);
+            msg.clear();
+        }
+        let mut full = playback(parse_demo(&bytes).unwrap().frames);
+        let mut decoder = crate::demo::DemoDecoder::new(&bytes).unwrap();
+        let first = decoder.next(&bytes).unwrap().unwrap();
+        let mut stream = StreamingDemo { bytes, decoder, play: playback(vec![first]), eof: false };
+        for dt in [0.04, 0.08, 0.17, 0.025].into_iter().cycle().take(100) {
+            let expected = demo_frame(&mut full, dt, false, &VID);
+            let actual = stream.frame(dt, false, &VID).unwrap();
+            assert!(stream.playback().demo.frames.len() <= 16);
+            assert_eq!(stream.playback().time, full.time);
+            assert_eq!(stream.playback().view.view_angles, full.view.view_angles);
+            assert_eq!(actual.image.pixels, expected.image.pixels);
+            assert_eq!(stream.at_end(), full.at_end());
+            if full.at_end() {
+                break;
+            }
+        }
+        assert!(stream.at_end());
+    }
+
     /// Entity `num` moved from `from` to `to` (x) this message.
     fn moved(num: i32, from: f32, to: f32) -> EntSnapshot {
         EntSnapshot { num, modelindex: 1, origin: [to, 0.0, 0.0], prev_origin: [from, 0.0, 0.0], ..Default::default() }
@@ -1367,7 +1590,7 @@ mod tests {
             time: f32::from(n) / 10.0,
             prev_time: f32::from(n - 1) / 10.0,
             viewheight: 22.0,
-            lightstyles: std::rc::Rc::new(vec!["m".into(), "az".into()]),
+            lightstyles: alloc::rc::Rc::new(vec!["m".into(), "az".into()]),
             ..Default::default()
         };
         let room = render::fixtures::lightmapped_demo_room(100, 200);
@@ -1403,7 +1626,7 @@ mod tests {
             time: f32::from(n) / 10.0,
             prev_time: f32::from(n - 1) / 10.0,
             viewheight: 22.0,
-            lightstyles: std::rc::Rc::new(vec!["m".into()]),
+            lightstyles: alloc::rc::Rc::new(vec!["m".into()]),
             ..Default::default()
         };
         let mut room = render::fixtures::lightmapped_demo_room(120, 0);
@@ -1837,7 +2060,7 @@ mod tests {
                 .map(|n| {
                     let mut m = message(n, Vec::new());
                     m.viewheight = 22.0;
-                    m.lightstyles = std::rc::Rc::new(vec!["m".into()]);
+                    m.lightstyles = alloc::rc::Rc::new(vec!["m".into()]);
                     if boom && n == 1 {
                         m.temp_entities.push(TempEntityEvent {
                             te_type: TE_EXPLOSION,

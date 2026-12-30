@@ -37,7 +37,7 @@ use super::band::Band;
 use super::light::{LightMap, any_dlight_reaches, face_lightmap_with, mark_dlights, mark_dlights_more};
 use super::raster::PolyGrads;
 use super::raster::{
-    FloatPlane, GradFace, GradView, ScreenProj, SurfGrads, calc_gradients, hash_index, shade_index, span_at,
+    FloatPlane, GradFace, GradView, ScreenProj, SurfGrads, c_ftoi, calc_gradients, hash_index, shade_index, span_at,
     span_cached, span_tex, span_turb,
 };
 use super::sky::{SkyView, draw_sky_span, sky_dome_scale, sky_texture};
@@ -53,7 +53,9 @@ use super::xray::{XrayModel, XrayOptions, XrayPaint, XraySpan, XraySurface, Xray
 use super::{Frame, Projection, ViewGeom};
 use crate::bsp::MipTex;
 use crate::bsp::{Bsp, CONTENTS_SOLID, DFace, TexInfo};
-use crate::math::{Vec3, c_ftoi, dot, normalize, sub};
+use crate::math::{Vec3, dot, normalize, sub};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 mod stages;
 pub(super) use stages::Stages;
@@ -80,7 +82,9 @@ const SURF_DRAWTURB: u8 = 0x10;
 const SURF_DRAWBACKGROUND: u8 = 0x40;
 
 /// `BACKFACE_EPSILON` (`r_local.h`).
-const BACKFACE_EPSILON: f64 = 0.01;
+// The nearest f32 is just below 0.01. Strict comparisons against an
+// f32 distance therefore select exactly the same faces as the C double.
+const BACKFACE_EPSILON: f32 = 0.01;
 /// `NEAR_CLIP` (`r_local.h`): `R_EmitEdge` clamps a vertex's depth to it.
 const NEAR_CLIP: f32 = 0.01;
 /// `r_draw.c`'s edge-cache codes in `medge_t.cachededgeoffset`.
@@ -421,7 +425,7 @@ impl EdgeState {
 /// [`c_ftoi`] widened for the edges' 44.20 `u` ([`Edge`]): truncation, the
 /// same value wherever id's `int` holds it, and id's 0x80000000 for a NaN.
 #[inline]
-fn c_ftoi64(x: f64) -> i64 {
+fn c_ftoi64(x: f32) -> i64 {
     if x.is_nan() { i64::from(i32::MIN) } else { x as i64 }
 }
 
@@ -615,7 +619,7 @@ impl EdgeState {
         // `R_PushDlights` over the world, and `R_MarkLights` over each inline
         // brush model's own subtree (`R_DrawBEntitiesOnList`); the external
         // boxes are instanced models, which id never marks.
-        let mut bits = std::mem::take(&mut self.dlight_bits);
+        let mut bits = core::mem::take(&mut self.dlight_bits);
         let world_head = bsp.models.first().and_then(|m| m.headnode.first().copied()).unwrap_or(0);
         mark_dlights(bsp, world_head, dlights, &mut bits);
         for e in ents.iter().skip(1).filter(|e| e.world_bsp) {
@@ -870,7 +874,7 @@ impl EdgeState {
         for fi in f0..end {
             let face = &bsp.faces[fi];
             let Some(plane) = usize::try_from(face.planenum).ok().and_then(|p| bsp.planes.get(p)) else { continue };
-            let d = (dot(self.modelorg, plane.normal) - plane.dist) as f64;
+            let d = dot(self.modelorg, plane.normal) - plane.dist;
             let back = face.side != 0;
             if (back && d < -BACKFACE_EPSILON) || (!back && d > BACKFACE_EPSILON) {
                 self.r_currentkey = 0;
@@ -905,12 +909,12 @@ impl EdgeState {
                 let pindex = self.frustum_indexes[i];
                 let c = self.clip[i];
                 let rejectpt = [minmaxs[pindex[0]], minmaxs[pindex[1]], minmaxs[pindex[2]]];
-                let d = dot(rejectpt, c.normal) as f64 - c.dist as f64;
+                let d = dot(rejectpt, c.normal) - c.dist;
                 if d <= 0.0 {
                     return;
                 }
                 let acceptpt = [minmaxs[pindex[3]], minmaxs[pindex[4]], minmaxs[pindex[5]]];
-                let d = dot(acceptpt, c.normal) as f64 - c.dist as f64;
+                let d = dot(acceptpt, c.normal) - c.dist;
                 if d >= 0.0 {
                     clipflags &= !(1 << i); // node is entirely on screen
                 }
@@ -933,9 +937,9 @@ impl EdgeState {
         }
         let n = &bsp.nodes[node as usize];
         let Some(plane) = usize::try_from(n.planenum).ok().and_then(|p| bsp.planes.get(p)) else { return };
-        let dotv: f64 = match plane.ptype {
-            0..=2 => (self.modelorg[plane.ptype as usize] - plane.dist) as f64,
-            _ => (dot(self.modelorg, plane.normal) - plane.dist) as f64,
+        let dotv: f32 = match plane.ptype {
+            0..=2 => self.modelorg[plane.ptype as usize] - plane.dist,
+            _ => dot(self.modelorg, plane.normal) - plane.dist,
         };
         let side = if dotv >= 0.0 { 0 } else { 1 };
         let (front, back) = (child_ref(n.children[side]), child_ref(n.children[side ^ 1]));
@@ -1027,7 +1031,7 @@ impl EdgeState {
             (u0, v0, lzi0, ceilv0) = (self.r_u1, self.r_v1, self.r_lzi1, self.r_ceilv1);
         } else {
             let (u, v, lzi) = self.project(pv0);
-            (u0, v0, lzi0, ceilv0) = (u, v, lzi, (v as f64).ceil() as i32);
+            (u0, v0, lzi0, ceilv0) = (u, v, lzi, v.ceil() as i32);
         }
         let (u1, v1, lzi1) = self.project(pv1);
         (self.r_u1, self.r_v1, self.r_lzi1) = (u1, v1, lzi1);
@@ -1042,7 +1046,7 @@ impl EdgeState {
             return;
         }
         self.r_emitted = true;
-        self.r_ceilv1 = (v1 as f64).ceil() as i32;
+        self.r_ceilv1 = v1.ceil() as i32;
         if ceilv0 == self.r_ceilv1 {
             // we cache unclipped horizontal edges as fully clipped
             if self.cacheoffset != NOT_CACHEABLE {
@@ -1070,7 +1074,7 @@ impl EdgeState {
         if v < 0 || v2 < v || v2 as usize >= self.h {
             return; // cannot happen with a clamped projection; a NaN guard
         }
-        let mut eu = c_ftoi64((u * 1_048_576.0 + 1_048_575.0) as f64);
+        let mut eu = c_ftoi64(u * 1_048_576.0 + 1_048_575.0);
         // avoid stepping off the edges of the screen
         if eu < self.vrect_x_adj_shift20 {
             eu = self.vrect_x_adj_shift20;
@@ -1081,7 +1085,7 @@ impl EdgeState {
         let e = self.edges.len() as u32;
         self.edges.push(Edge {
             u: eu,
-            u_step: c_ftoi64((u_step * 1_048_576.0) as f64),
+            u_step: c_ftoi64(u_step * 1_048_576.0),
             prev: NONE,
             next: NONE,
             surfs,
@@ -1376,12 +1380,12 @@ impl EdgeState {
             let pindex = self.frustum_indexes[i];
             let c = self.clip[i];
             let rejectpt = [minmaxs[pindex[0]], minmaxs[pindex[1]], minmaxs[pindex[2]]];
-            let d = dot(rejectpt, c.normal) as f64 - c.dist as f64;
+            let d = dot(rejectpt, c.normal) - c.dist;
             if d <= 0.0 {
                 return BMODEL_FULLY_CLIPPED;
             }
             let acceptpt = [minmaxs[pindex[3]], minmaxs[pindex[4]], minmaxs[pindex[5]]];
-            let d = dot(acceptpt, c.normal) as f64 - c.dist as f64;
+            let d = dot(acceptpt, c.normal) - c.dist;
             if d <= 0.0 {
                 clipflags |= 1 << i;
             }
@@ -1493,7 +1497,7 @@ impl EdgeState {
             let Some(plane) = usize::try_from(face.planenum).ok().and_then(|p| e.bsp.planes.get(p)) else {
                 return false;
             };
-            let d = (dot(modelorg, plane.normal) - plane.dist) as f64;
+            let d = dot(modelorg, plane.normal) - plane.dist;
             if face.side != 0 { d < -BACKFACE_EPSILON } else { d > BACKFACE_EPSILON }
         })
     }
@@ -2109,7 +2113,9 @@ impl EdgeState {
                 (paint, [s.d_ziorigin, s.d_zistepu, s.d_zistepv])
             };
             // D_DrawZSpans' step along a row, the plane's for every span.
-            let izistep = c_ftoi((zi[1] * 32768.0 * 65536.0) as f64);
+            // Scaling the f32 plane by a power of two is exact up to overflow,
+            // where both conversions return INT_MIN. Keep Z spans in native f32.
+            let izistep = c_ftoi(zi[1] * 2_147_483_648.0);
             surfs.push(Some(SurfDraw { paint, zi, izistep, background }));
         }
         prof.add(|st| st.faces_drawn += faces);
@@ -2118,8 +2124,8 @@ impl EdgeState {
         }
         WorldDraw {
             surfs,
-            spans: std::mem::take(&mut self.spans),
-            rows: std::mem::take(&mut self.row_spans),
+            spans: core::mem::take(&mut self.spans),
+            rows: core::mem::take(&mut self.row_spans),
             w: self.w,
             zplace: opts.zbuffer_place(&frame.geom),
             sky,
@@ -2360,10 +2366,10 @@ impl WorldDraw<'_> {
                     continue;
                 };
                 // As the band stored it, pairs and all ([`draw_zspan`]).
-                let zi = (ziorigin + v as f32 * zistepv + u as f32 * zistepu) as f64;
+                let zi = ziorigin + v as f32 * zistepv + u as f32 * zistepu;
                 let (zwidth, zx, zy) = self.zplace;
                 let odd_start = (zwidth * (v + zy) + u + zx) & 1 == 1;
-                draw_zspan(&mut world_z[v * w + u..v * w + u + n], c_ftoi(zi * 32768.0 * 65536.0), *izistep, odd_start);
+                draw_zspan(&mut world_z[v * w + u..v * w + u + n], c_ftoi(zi * 2_147_483_648.0), *izistep, odd_start);
             }
         }
     }
@@ -2415,27 +2421,24 @@ impl WorldDraw<'_> {
                         span_cached(row, u, v, grads, texels, block.bw, block.bh, persp);
                     }
                     Paint::Texels { grads, texture, shade, lightmap } => {
-                        let (pixels, tw, th) = texture
-                            .map_or((&[][..], 0, 0), |mt| (&mt.pixels[..], mt.width as usize, mt.height as usize));
-                        span_tex(
-                            row,
-                            &span_at(grads, u, v),
-                            grads,
-                            pixels,
-                            tw,
-                            th,
-                            palette,
-                            *shade,
-                            lightmap.as_ref(),
-                            colormap,
-                        );
+                        let sp = span_at(grads, u, v);
+                        let tiled = cfg!(not(feature = "std"))
+                            && persp != super::raster::PerspSpan::Exact
+                            && lightmap.is_none()
+                            && texture
+                                .is_some_and(|mt| super::raster::span_tile(row, &sp, grads, mt, *shade, colormap));
+                        if !tiled {
+                            let (pixels, tw, th) = texture
+                                .map_or((&[][..], 0, 0), |mt| (&mt.pixels[..], mt.width as usize, mt.height as usize));
+                            span_tex(row, &sp, grads, pixels, tw, th, palette, *shade, lightmap.as_ref(), colormap);
+                        }
                     }
                     Paint::Flat { grads, colour, shade, lightmap } => {
                         span_tex(
                             row,
                             &span_at(grads, u, v),
                             grads,
-                            std::slice::from_ref(colour),
+                            core::slice::from_ref(colour),
                             1,
                             1,
                             palette,
@@ -2448,14 +2451,17 @@ impl WorldDraw<'_> {
                 if !background {
                     drawn += n as u64;
                 }
+                if zrow.is_empty() {
+                    continue;
+                }
                 // D_DrawZSpans. The step is copied out of the surface first:
                 // read through its reference, it is read again after every
                 // store (the compiler cannot tell the z row from it), and
                 // the loop is not vectorized (the browser builds' SIMD).
-                let zi = (ziorigin + v as f32 * zistepv + u as f32 * zistepu) as f64;
+                let zi = ziorigin + v as f32 * zistepv + u as f32 * zistepu;
                 let (zwidth, zx, zy) = self.zplace;
                 let odd_start = (zwidth * (v + zy) + u + zx) & 1 == 1;
-                draw_zspan(zrow, c_ftoi(zi * 32768.0 * 65536.0), *izistep, odd_start);
+                draw_zspan(zrow, c_ftoi(zi * 2_147_483_648.0), *izistep, odd_start);
             }
         }
         drawn
@@ -2493,12 +2499,25 @@ fn draw_zspan(zrow: &mut [i16], izi: i32, izistep: i32, odd_start: bool) {
     }
     // A pair's second pixel (an odd address, after the span's first pixel)
     // takes the first's sign when that was negative.
-    let (mut izi, mut prev) = (izi, 0);
-    for (k, z) in zrow.iter_mut().enumerate() {
-        let second = k > 0 && (k + usize::from(odd_start)) & 1 == 1;
-        *z = if second && prev < 0 { -1 } else { (izi >> 16) as i16 };
-        prev = izi;
+    // Align once and write pairs directly. This also avoids a vector of
+    // boolean lane masks that the Xtensa backend cannot lower.
+    let mut izi = izi;
+    let mut row = zrow;
+    if odd_start {
+        let Some((first, tail)) = row.split_first_mut() else { return };
+        *first = (izi >> 16) as i16;
         izi = izi.wrapping_add(izistep);
+        row = tail;
+    }
+    let mut pairs = row.chunks_exact_mut(2);
+    for pair in &mut pairs {
+        let second = izi.wrapping_add(izistep);
+        pair[0] = (izi >> 16) as i16;
+        pair[1] = ((second >> 16) | (izi >> 31)) as i16;
+        izi = second.wrapping_add(izistep);
+    }
+    if let [last] = pairs.into_remainder() {
+        *last = (izi >> 16) as i16;
     }
 }
 
@@ -2778,7 +2797,9 @@ mod tests {
             let cam = Camera { roll: (k % 5) as f32 * 3.0 - 6.0, ..Camera::looking_at(eye, [0.0, 0.0, 0.0], 90.0) };
             check(&room, cam, 97 + k, 61 + k % 7);
         }
+        #[cfg(feature = "std")]
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");
+        #[cfg(feature = "std")]
         if let Ok(pak) = crate::pak::Pak::open(&path) {
             for (map, eyes) in [
                 ("e1m1", [[480.0, -352.0, 110.0], [544.0, 288.0, 50.0], [600.0, 140.0, 88.0]]),

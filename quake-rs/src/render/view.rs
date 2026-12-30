@@ -7,6 +7,8 @@
 
 use super::{Camera, Image, Palette};
 use crate::math::Vec3;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::sbar::{IT_INVISIBILITY, IT_INVULNERABILITY, IT_QUAD, IT_SUIT};
 
 /// Quake's `V_CalcBob` (view.c): the sinusoidal head-bob amount (world units) to
@@ -18,7 +20,7 @@ use crate::sbar::{IT_INVISIBILITY, IT_INVULNERABILITY, IT_QUAD, IT_SUIT};
 /// unchanged. The first-person weapon, being anchored to the camera, stays
 /// screen-stable while the world bobs — the classic Quake look.
 pub fn view_bob(vel_xy: f32, time: f32) -> f32 {
-    use std::f32::consts::PI;
+    use core::f32::consts::PI;
     const CL_BOB: f32 = 0.02;
     const CL_BOBCYCLE: f32 = 0.6;
     const CL_BOBUP: f32 = 0.5;
@@ -130,7 +132,7 @@ impl FramePalette {
     /// The 256 colours as bytes, RGBA per entry.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 1024] {
-        std::array::from_fn(|i| self.0[i / 4][i % 4])
+        core::array::from_fn(|i| self.0[i / 4][i % 4])
     }
 }
 

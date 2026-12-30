@@ -39,6 +39,8 @@
 
 use crate::bsp::Bsp;
 use crate::math::{Vec3, cross, dot, normalize, sub};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use alias::{AliasDraw, prepare_alias_model, prepare_viewmodel};
 use raster::{Projected, hash_color, raster_triangle};
 use sprite::{SpriteDraw, SpriteView};
@@ -184,6 +186,7 @@ impl Image {
     }
 }
 
+#[cfg(feature = "std")]
 impl Image<[u8; 3]> {
     /// Write the image as a binary (P6) PPM file.
     pub fn write_ppm(&self, path: &str) -> std::io::Result<()> {
@@ -228,8 +231,10 @@ pub fn nearest_index(palette: &Palette, rgb: [u8; 3]) -> u8 {
 
 /// Spare frame buffers kept: one frame's screen, a view drawn apart, and a
 /// spare.
+#[cfg(feature = "std")]
 const SPARE_FRAMES: usize = 3;
 
+#[cfg(feature = "std")]
 thread_local! {
     /// Pixel buffers of frames handed back by [`recycle_image`].
     static SPARE_PIXELS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -237,6 +242,8 @@ thread_local! {
 
 /// Hand a finished frame's pixel buffer back so the next frame reuses it
 /// instead of allocating (the host calls this once the frame is presented).
+/// Without `std`, this releases the image. To reuse its pixels call
+/// [`Renderer::render_into`] with the same image on each frame.
 /// Nothing drawn depends on whether it is called.
 pub fn recycle_image(image: Image) {
     recycle_pixels(image.pixels);
@@ -244,6 +251,7 @@ pub fn recycle_image(image: Image) {
 
 /// [`recycle_image`] for a bare pixel buffer (the warp's snapshot, a
 /// presented frame's).
+#[cfg(feature = "std")]
 pub fn recycle_pixels(pixels: Vec<u8>) {
     if pixels.capacity() == 0 {
         return;
@@ -256,11 +264,22 @@ pub fn recycle_pixels(pixels: Vec<u8>) {
     });
 }
 
+/// Release a temporary pixel buffer. Embedded callers reuse the image directly.
+#[cfg(not(feature = "std"))]
+pub fn recycle_pixels(_pixels: Vec<u8>) {}
+
 /// A spare pixel buffer (old contents and all), or an empty one.
+#[cfg(feature = "std")]
 pub(crate) fn take_spare_pixels() -> Vec<u8> {
     SPARE_PIXELS.with(|s| s.borrow_mut().pop()).unwrap_or_default()
 }
 
+#[cfg(not(feature = "std"))]
+pub(crate) fn take_spare_pixels() -> Vec<u8> {
+    Vec::new()
+}
+
+#[cfg(feature = "std")]
 thread_local! {
     /// The pixels every frame-sized buffer is first allocated for
     /// ([`reserve_frames`]); 0: each as large as its frame.
@@ -278,17 +297,26 @@ thread_local! {
 /// one size, a hole fits the next one, and a walk ends where a page opened
 /// at the largest size begins. A reserve is address space: only the
 /// pixels a frame writes are ever touched.
+#[cfg(feature = "std")]
 pub fn reserve_frames(pixels: usize) {
     FRAME_RESERVE.with(|r| r.set(pixels));
 }
+
+/// Embedded callers preallocate their own images and keep the renderer
+/// between frames. There is no process-wide reservation.
+#[cfg(not(feature = "std"))]
+pub fn reserve_frames(_pixels: usize) {}
 
 /// `v` at `len` elements, any new ones `fill` — first grown to
 /// [`reserve_frames`]' pixels (`per_pixel` elements each) when it is too
 /// small, so it moves once at most.
 pub(crate) fn resize_frame_buffer<T: Clone>(v: &mut Vec<T>, len: usize, per_pixel: usize, fill: T) {
     if len > v.capacity() {
-        let reserve = FRAME_RESERVE.with(std::cell::Cell::get).saturating_mul(per_pixel);
-        v.reserve_exact(len.max(reserve) - v.len());
+        #[cfg(feature = "std")]
+        let pixels = FRAME_RESERVE.with(std::cell::Cell::get);
+        #[cfg(not(feature = "std"))]
+        let pixels = 0usize;
+        v.reserve_exact(len.max(pixels.saturating_mul(per_pixel)) - v.len());
     }
     v.resize(len, fill);
 }
@@ -554,7 +582,7 @@ impl Projection {
 /// in double, the result stored to a `float`. A degenerate field of view
 /// (a tangent under 1e-6, or not a number) is read as 90 degrees, 2.0.
 pub(crate) fn horizontal_fov(fov_x: f32) -> f32 {
-    let hfov = 2.0 * (f64::from(fov_x / 360.0) * std::f64::consts::PI).tan();
+    let hfov = 2.0 * (f64::from(fov_x / 360.0) * core::f64::consts::PI).tan();
     if hfov.abs() >= 2e-6 { hfov as f32 } else { 2.0 }
 }
 
@@ -1093,6 +1121,7 @@ impl Renderer {
 
     /// Turn the profiler on with its counters at zero: the frames drawn from
     /// now on add into [`RenderStats`] until [`Renderer::stats_end`].
+    /// Bare-metal targets record counts only. Time the frame on the platform clock.
     pub fn stats_begin(&mut self) {
         self.prof.begin();
     }
@@ -1145,6 +1174,42 @@ impl Renderer {
         self.render_into_with(scene, &[], screen);
     }
 
+    /// Draw an opaque BSP without allocating a depth buffer. The edge pass already
+    /// resolves visibility between walls. Scenes with depth-tested objects, extra
+    /// views or diagnostics use the normal renderer so those effects stay intact.
+    pub fn render_world_into(&mut self, scene: &Scene, screen: &mut Image) {
+        let (w, h) = scene.options.video.clamp_to_max(scene.width, scene.height);
+        if !scene.models.is_empty()
+            || !scene.sprites.is_empty()
+            || !scene.particles.is_empty()
+            || scene.viewmodel.is_some()
+            || !scene.options.video.torches.is_off()
+            || scene.options.window.is_some()
+            || scene.options.screen.is_some()
+            || self.xray.is_some()
+            || (w, h) != (screen.w, screen.h)
+            || screen.pixels.len() != w.saturating_mul(h)
+        {
+            return self.render_into(scene, screen);
+        }
+        self.zlen = 0;
+        if w == 0 || h == 0 {
+            return;
+        }
+        if self.map != Some(MapShape::of(scene.world)) {
+            self.begin_map(scene.world);
+        }
+        self.surfaces.begin_frame();
+        let frame = Frame::with_torches(scene, w, h, None);
+        let mut jobs = Vec::new();
+        if let Some(world) = self.edge.build(&frame, &mut self.surfaces, &mut jobs, &mut self.prof) {
+            let mut band = band::Band::opaque(w, &mut screen.pixels);
+            let bakes = surf::Bakes::new(jobs);
+            bakes.work();
+            world.draw_band(&mut band, &frame, &bakes);
+        }
+    }
+
     /// [`Renderer::render_into`], and in the same pass of the renderer's
     /// threads the world under the view in each of `windows`
     /// ([`Renderer::render_window`]'s rectangles: 2026's status bar overlay,
@@ -1162,6 +1227,10 @@ impl Renderer {
             for &part in windows {
                 self.render_window(scene, part, screen);
             }
+            return;
+        }
+        if windows.is_empty() {
+            self.draw(&[Placed::at(scene, x, y)], &mut screen.pixels, sw);
             return;
         }
         let (mut views, mut apart) = (vec![Placed::at(scene, x, y)], Vec::new());
@@ -1278,11 +1347,12 @@ impl Renderer {
         // have are the round's bakes, done by its threads before their bands.
         self.surfaces.begin_frame();
         let mut jobs = Vec::new();
-        let (mut ready, mut targets) = (Vec::new(), Vec::new());
+        let mut ready = Vec::with_capacity(views.len());
+        let mut targets = Vec::with_capacity(views.len());
         let mut z = &mut self.zbuf[..pixels];
         for view in views {
             let (w, h) = view.size();
-            let (mine, rest) = std::mem::take(&mut z).split_at_mut(w.saturating_mul(h));
+            let (mine, rest) = core::mem::take(&mut z).split_at_mut(w.saturating_mul(h));
             z = rest;
             if w == 0 || h == 0 {
                 continue;
@@ -1313,7 +1383,10 @@ impl Renderer {
         // EXTRA, debug only: with an x-ray capture, which thread drew which
         // rows of the main view (each thread numbered as it starts).
         let capture_bands = self.xray.is_some();
+        #[cfg(feature = "std")]
         let (ordinals, band_log) = (std::sync::atomic::AtomicU32::new(0), std::sync::Mutex::new(Vec::new()));
+        #[cfg(not(feature = "std"))]
+        let mut band_log = Vec::new();
         let start = || {
             let (t, mut prof) = (prof.now(), prof.for_band());
             bakes.work();
@@ -1321,17 +1394,20 @@ impl Renderer {
                 let ns = t.elapsed().as_nanos() as u64;
                 prof.add(|s| s.surf_bake_ns += ns);
             }
+            #[cfg(feature = "std")]
             let ordinal = if capture_bands { ordinals.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { 0 };
+            #[cfg(not(feature = "std"))]
+            let ordinal = 0;
             (prof, ordinal)
         };
         let bands = workers.run(rows, stride, targets, start, |view, band, (prof, ordinal)| {
             if capture_bands && view == 0 {
                 let r = band.rows();
-                band_log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((
-                    r.start as u32,
-                    r.end as u32,
-                    *ordinal,
-                ));
+                let entry = (r.start as u32, r.end as u32, *ordinal);
+                #[cfg(feature = "std")]
+                band_log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(entry);
+                #[cfg(not(feature = "std"))]
+                band_log.push(entry);
             }
             let (frame, world, entities) = &ready[view];
             let tw = prof.now();
@@ -1360,7 +1436,14 @@ impl Renderer {
         if let (Some(x), Some((frame, world, entities))) = (self.xray.as_deref_mut(), ready.first()) {
             if x.view.is_some() && x.spans.is_empty() && frame.scene.options.window.is_none() {
                 world.xray_spans(frame.h, &mut x.spans, &mut x.world_z);
-                x.bands = band_log.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                #[cfg(feature = "std")]
+                {
+                    x.bands = band_log.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                #[cfg(not(feature = "std"))]
+                {
+                    x.bands = band_log;
+                }
                 x.bands.sort_unstable();
                 x.threads = threads as u32;
                 x.zbuf.clear();
@@ -1394,21 +1477,17 @@ impl Renderer {
         for (_, world, _) in ready {
             self.edge.recycle(world);
         }
-        if let Some(t) = t {
-            let ns = t.elapsed().as_nanos() as u64;
-            self.prof.add(|s| {
-                s.bands_ns += ns;
-                s.band_threads += threads;
-                s.thread_rounds += u64::from(threads > 1);
-            });
-        }
-        if let Some(t) = t_view {
-            let ns = t.elapsed().as_nanos() as u64;
-            self.prof.add(|s| {
-                s.views += drawn;
-                s.view_ns += ns;
-            });
-        }
+        self.prof.add(|s| {
+            s.band_threads += threads;
+            s.thread_rounds += u64::from(threads > 1);
+            s.views += drawn;
+            if let Some(t) = t {
+                s.bands_ns += t.elapsed().as_nanos() as u64;
+            }
+            if let Some(t) = t_view {
+                s.view_ns += t.elapsed().as_nanos() as u64;
+            }
+        });
     }
 
     /// Record the stages of the frames from now on (`on`), or stop: what
@@ -1422,7 +1501,7 @@ impl Renderer {
     /// The stages recorded since [`Renderer::set_stages`] (or the last take),
     /// as text; recording goes on.
     pub fn take_stages(&mut self) -> Option<String> {
-        self.edge.stages.as_mut().map(|st| std::mem::take(&mut st.text))
+        self.edge.stages.as_mut().map(|st| core::mem::take(&mut st.text))
     }
 
     /// How many threads draw a frame (1, the default: the calling thread
@@ -1435,6 +1514,7 @@ impl Renderer {
     /// Draw the frames from now on on `threads` threads (at least 1): the
     /// calling thread and `threads - 1` more, spawned for each frame's bands
     /// (`std::thread::scope`) and joined before [`Renderer::render`] returns.
+    /// Without `std`, rendering always runs on the calling thread.
     pub fn set_threads(&mut self, threads: usize) {
         self.workers = band::Workers::new(threads);
     }
@@ -1910,9 +1990,26 @@ mod tests {
     use super::*;
     use crate::render::fixtures::{render_once, synthetic_liquid_pixels, synthetic_sky_pixels};
 
+    #[test]
+    fn opaque_world_matches_full_pass_without_z_storage() {
+        let bsp = demo_room();
+        let palette = core::array::from_fn(|i| [i as u8, 0, 0]);
+        let mut lean = Renderer::new();
+        let mut full = Renderer::new();
+        let mut out = Image::new(120, 160, 17u8);
+        for x in [-125.0, 0.0, 100.0] {
+            let cam = Camera::looking_at([x, -147.0, 8.0], [0.0; 3], 76.0);
+            let scene = Scene::new(&bsp, cam, 120, 160, &palette);
+            lean.render_world_into(&scene, &mut out);
+            assert_eq!(out, full.render(&scene));
+            assert_eq!(lean.zbuf.capacity(), 0);
+        }
+    }
+
     /// Under a reserve, a frame's buffers — the pool's, a presented frame's
     /// RGBA — are allocated once for the reserve and never move as frames
     /// grow up to it; past it, or with none, a buffer grows as its frame.
+    #[cfg(feature = "std")]
     #[test]
     fn a_reserve_allocates_frame_buffers_once() {
         let sizes = [(640, 400), (1920, 1080), (2560, 1440), (3000, 2000)];
@@ -2394,7 +2491,7 @@ mod tests {
                 assert!(windows.len() > 3 || r.zbuf() == z, "{threads} threads: the view's z");
                 assert!(r.surfaces.block_entries() == cache, "{threads} threads: the surface cache");
                 assert_eq!(stats.views as usize, 1 + windows.len());
-                let rounds = if threads == 1 { 0 } else { 1 + u64::from(windows.len() > 3) };
+                let rounds = if r.threads() == 1 { 0 } else { 1 + u64::from(windows.len() > 3) };
                 assert_eq!(stats.thread_rounds, rounds, "{threads} threads, {} windows", windows.len());
                 assert!(one_by_one(threads).0.pixels == screen.pixels, "{threads} threads, one by one");
             }
@@ -2481,6 +2578,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn ppm_header_sanity() {
         // Write a tiny image to a temp PPM, check the P6 header, then remove it.

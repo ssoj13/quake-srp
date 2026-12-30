@@ -16,6 +16,8 @@
 use super::sv_world::sv_move;
 use super::{EntFlags, MoveType, Server, UserCmd};
 use crate::math::{Vec3, angle_vectors};
+#[cfg(not(any(feature = "std", test)))]
+use crate::prelude::FloatExt;
 
 // Player-movement cvars (sv_user.c defaults). This engine has no console-cvar
 // subsystem, so the values are faithful constants instead of a registry.
@@ -56,7 +58,7 @@ impl Server {
         let origin = self.vm.ent_vec(ent, self.vm.fo().origin);
         let view_ofs = self.vm.ent_vec(ent, self.vm.fo().view_ofs);
         let yaw = self.vm.ent_vec(ent, self.vm.fo().angles)[crate::math::YAW];
-        let angleval = f64::from(yaw) * std::f64::consts::PI * 2.0 / 360.0;
+        let angleval = f64::from(yaw) * core::f64::consts::PI * 2.0 / 360.0;
         let sinval = angleval.sin() as f32;
         let cosval = angleval.cos() as f32;
 

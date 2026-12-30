@@ -29,7 +29,7 @@
 //!
 //! ## Design notes
 //!
-//! * **Zero external dependencies.** Only `std`. Builds offline.
+//! * The default build includes desktop I/O. Disable default features for `core + alloc`.
 //! * **No `unsafe`.** The C code casts raw file buffers straight into structs;
 //!   here every field is decoded explicitly through [`read::Reader`], so a
 //!   malformed or truncated file yields a [`QError`] instead of UB.
@@ -37,6 +37,30 @@
 //!   are replaced by `*::from_le_bytes`, so loaders are correct on any host.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg_attr(not(feature = "std"), macro_use)]
+extern crate alloc;
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
+
+#[cfg(not(feature = "std"))]
+mod prelude {
+    pub use alloc::{
+        borrow::ToOwned,
+        boxed::Box,
+        string::{String, ToString},
+        vec::Vec,
+    };
+    pub use num_traits::Float as FloatExt;
+}
+
+mod collections {
+    #[cfg(not(feature = "std"))]
+    pub use hashbrown::{HashMap, HashSet};
+    #[cfg(feature = "std")]
+    pub use std::collections::{HashMap, HashSet};
+}
 
 pub mod error;
 pub mod read;

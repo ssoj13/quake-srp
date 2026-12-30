@@ -9,6 +9,8 @@
 
 use super::{Outbox, Server};
 use crate::Result;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::vm::Vm;
 
 // ---------------------------------------------------------------------------
@@ -187,7 +189,7 @@ pub fn lightstyle_scales_at(styles: &[String], time: f64, lerp: LerpLightStyles)
         LerpLightStyles::Classic => (p.floor() as i64, 0.0),
         LerpLightStyles::Smooth => (p.floor() as i64, if p.is_finite() { (p - p.floor()) as f32 } else { 0.0 }),
     };
-    std::array::from_fn(|j| {
+    core::array::from_fn(|j| {
         let map = styles.get(j).map(|s| s.as_bytes()).unwrap_or(b"");
         lightstyle_value(map, i, frac, lerp) as f32 / NORMAL
     })
@@ -398,6 +400,7 @@ mod tests {
 
     /// The worldspawn patterns are the shareware progs' own (when id's pak is
     /// here): what `lightstyle()` stores on e1m1 is this table.
+    #[cfg(feature = "std")]
     #[test]
     fn the_worldspawn_patterns_are_ids_progs() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");

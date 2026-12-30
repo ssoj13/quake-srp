@@ -15,6 +15,7 @@
 //! that wrote this ran 300,000 and 1,000: no difference).
 
 use super::*;
+#[cfg(feature = "std")]
 use crate::render::{Camera, Scene};
 
 // ---------------------------------------------------------------------------
@@ -274,11 +275,15 @@ impl CScan {
                 self.reached.pushback_past_pushed += u64::from(past_pushed);
                 let at = |k: usize| (0..self.edges.len()).find(|&e| self.line_pos[e] == k);
                 let hi_pos = self.line_pos[pedge];
-                if let Some(e) = at(hi_pos + 1) {
-                    self.reached.pushback_next_removed += u64::from(removed_here[e]);
-                }
-                if let Some(e) = at(hi_pos - 1) {
-                    self.reached.pushback_prev_removed += u64::from(removed_here[e]);
+                // mark_line gives positions starting at 1. A synthetic
+                // edge outside the marked line has no neighbours.
+                if hi_pos != usize::MAX {
+                    if let Some(e) = at(hi_pos + 1) {
+                        self.reached.pushback_next_removed += u64::from(removed_here[e]);
+                    }
+                    if let Some(e) = at(hi_pos - 1) {
+                        self.reached.pushback_prev_removed += u64::from(removed_here[e]);
+                    }
                 }
                 self.pushed_this_line[pedge] = true;
             }
@@ -962,7 +967,7 @@ fn random_table(rng: &mut Rng, domain: Domain) -> Table {
 }
 
 fn report(name: &str, n: u64, r: &Reached, same: u64, undefined: u64, differ: u64) {
-    eprintln!(
+    std::eprintln!(
         "[{name}] tables {n} (same {same}, id-UB {undefined}, differ {differ}); lines {}, spans {}, inserted {}, removed {} (on their first line {}); \
          pushbacks {} (walked {}, to head {}, past a removed edge's place {}, next ends here {}, prev ends here {}, past one pushed this line {}); \
          ties {}; 1/z sorts {}; two-sided edges visits {}; tail pushed {}; walk past head {}",
@@ -1015,7 +1020,7 @@ fn the_one_walk_scan_is_ids_on_random_tables() {
         }
         report(&format!("{domain:?}"), tables, &total, same, undefined, differ);
         if let Some((t, v)) = &first_diff {
-            eprintln!("  smallest differing table: {v:?}\n  {t:?}");
+            std::eprintln!("  smallest differing table: {v:?}\n  {t:?}");
         }
         if domain != Domain::Wild {
             assert_eq!(differ, 0, "{domain:?}: the fused scan differs from id's");
@@ -1042,11 +1047,11 @@ fn an_edge_past_the_tail_is_where_the_walks_part() {
     t.edges.push(TEdge { u: (3 << 20) + (1 << 19), u_step: 2 << 20, surfs: [0, 2], v: 0, last: 2, next: NONE });
     t.sort_in(0);
     let (verdict, r) = compare(&t);
-    eprintln!("[past the tail] {verdict:?}, tail pushed {}", r.tail_pushed);
+    std::eprintln!("[past the tail] {verdict:?}, tail pushed {}", r.tail_pushed);
     let (spans, snaps, _) = fused(&t);
     let mut c = t.ids();
     c.scan_edges();
-    eprintln!(
+    std::eprintln!(
         "  fused spans {spans:?}\n  id's   spans {:?}\n  fused tables {:?}\n  id's   tables {:?}",
         c.emitted,
         snaps.iter().map(|s| &s.0).collect::<Vec<_>>(),
@@ -1061,6 +1066,7 @@ fn an_edge_past_the_tail_is_where_the_walks_part() {
 
 /// The table `R_RenderWorld` and `R_DrawBEntitiesOnList` leave for the scan
 /// of `scene` at `w x h` (the world and every inline model at rest).
+#[cfg(feature = "std")]
 fn real_table(scene: &Scene, w: usize, h: usize) -> Table {
     let bsp = scene.world;
     let mut edge = EdgeState::new();
@@ -1112,11 +1118,12 @@ fn real_table(scene: &Scene, w: usize, h: usize) -> Table {
     t
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn the_one_walk_scan_is_ids_on_the_maps() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");
     let Ok(pak) = crate::pak::Pak::open(&path) else {
-        eprintln!("no pak");
+        std::eprintln!("no pak");
         return;
     };
     let pal = [[0u8; 3]; 256];
@@ -1163,7 +1170,7 @@ fn the_one_walk_scan_is_ids_on_the_maps() {
                 Verdict::IdUndefined => undefined += 1,
                 Verdict::Differs { .. } => {
                     differ += 1;
-                    eprintln!("  {map} {cam:?} {w}x{h}: {verdict:?}");
+                    std::eprintln!("  {map} {cam:?} {w}x{h}: {verdict:?}");
                 }
             }
         }

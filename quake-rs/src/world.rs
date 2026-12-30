@@ -17,20 +17,18 @@
 //!
 //! This port is `#![forbid(unsafe_code)]` and never panics on bad map data:
 //!
-//! * A single uniform [`Hull`] type is synthesized for all three world hulls
-//!   ([`build_hull`]). Hull 0 is rebuilt from `bsp.nodes`, replacing each leaf
-//!   child with that leaf's `contents`; hulls 1 and 2 copy `bsp.clipnodes`
-//!   (whose negative children already *are* contents). Any out-of-range index
-//!   encountered during the rebuild is replaced by `CONTENTS_SOLID`, so the
-//!   synthesized tree always terminates.
+//! * [`Hull`] borrows node tables directly. Hull 0 resolves a leaf's contents
+//!   when visited. Hulls 1 and 2 use the contents stored in each clipnode.
+//!   A missing leaf is treated as `CONTENTS_SOLID`.
 //! * The trace and point walks index every clipnode and plane through
 //!   `.get(..)`; an out-of-range node number is treated as solid contents
 //!   (a conservative, terminating choice) rather than aborting.
-//! * The recursion in [`recursive_hull_check`] is bounded by an explicit depth
-//!   guard so a malformed (cyclic) tree cannot recurse forever.
+//! * [`recursive_hull_check`] iterates with a node visit budget, including
+//!   when given a cyclic or otherwise malformed tree.
 
 use crate::bsp::{
-    Bsp, CONTENTS_CURRENT_0, CONTENTS_CURRENT_DOWN, CONTENTS_EMPTY, CONTENTS_SOLID, CONTENTS_WATER, DPlane,
+    Bsp, CONTENTS_CURRENT_0, CONTENTS_CURRENT_DOWN, CONTENTS_EMPTY, CONTENTS_SOLID, CONTENTS_WATER, DClipNode, DLeaf,
+    DNode, DPlane,
 };
 use crate::math::{Vec3, dot};
 use crate::vm::HostTrace;
@@ -43,6 +41,7 @@ pub use crate::vm::HostTrace as Trace;
 /// `DIST_EPSILON` — "1/32 epsilon to keep floating point happy" (world.c).
 pub const DIST_EPSILON: f32 = 0.03125;
 
+#[cfg(feature = "std")]
 thread_local! {
     /// Monotonic count of BSP box/line traces ([`trace_world`] + [`trace_submodel`]).
     /// A free-running diagnostic the sim benchmark samples to report collision
@@ -52,50 +51,42 @@ thread_local! {
 
 /// Current total BSP traces performed (since process start or the last
 /// [`reset_trace_count`]). Used by the sim benchmark; not gameplay state.
+#[cfg(feature = "std")]
 pub fn trace_count() -> u64 {
     TRACE_COUNT.with(|c| c.get())
 }
 
 /// Reset the [`trace_count`] running total to zero.
+#[cfg(feature = "std")]
 pub fn reset_trace_count() {
     TRACE_COUNT.with(|c| c.set(0));
 }
 
 #[inline]
 fn bump_trace_count() {
+    #[cfg(feature = "std")]
     TRACE_COUNT.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-/// Recursion-depth ceiling for [`recursive_hull_check`]. The C recursion is
-/// bounded by the BSP depth; a malformed (cyclic) hull could otherwise recurse
-/// without end. This generously exceeds any real Quake BSP depth.
-const MAX_HULL_DEPTH: u32 = 16384;
-
-/// One collision node, mirroring `dclipnode_t` but with the leaf/contents
-/// distinction already resolved into `children`:
-///
-/// * `children[k] >= 0` — index of another [`ClipNode`] within the same hull.
-/// * `children[k] <  0` — a `CONTENTS_*` value (the region's contents).
-///
-/// `planenum` indexes the shared plane slice ([`Hull::planes`]).
-#[derive(Debug, Clone, Copy)]
-struct ClipNode {
-    planenum: u32,
-    children: [i32; 2],
+/// A view of the map's existing tables. No per-world cache or duplicate
+/// 12-byte nodes are needed, including after a map reload at the same address.
+enum ClipNodes<'a> {
+    Point(&'a [DNode], &'a [DLeaf]),
+    Brush(&'a [DClipNode]),
 }
 
-/// A self-contained clipping hull: the synthesized collision nodes, a borrow of
-/// the map's plane table, the head node to start traces from, and the hull's
-/// clip box (the size of the object this hull models, used to offset box
-/// traces into point traces).
+impl ClipNodes<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Point(nodes, _) => nodes.len(),
+            Self::Brush(nodes) => nodes.len(),
+        }
+    }
+}
+
+/// Collision nodes, plane table, starting node and box dimensions for a trace.
 pub struct Hull<'a> {
-    /// The synthesized clip-node table (hull 0 from `bsp.nodes`, hulls 1/2 from
-    /// `bsp.clipnodes`). Behind an `Rc` and served from a per-world cache
-    /// ([`HULL_CACHE`]) so the (potentially thousands-of-entry) table is built
-    /// ONCE per loaded map instead of rebuilt on every trace — the sim does
-    /// hundreds of traces per tick. The table is a pure, immutable function of the
-    /// `Bsp`, so sharing it is byte-identical.
-    clipnodes: std::rc::Rc<Vec<ClipNode>>,
+    clipnodes: ClipNodes<'a>,
     planes: &'a [DPlane],
     headnode: i32,
     clip_mins: Vec3,
@@ -146,73 +137,6 @@ impl<'a> Hull<'a> {
     }
 }
 
-/// A cheap identity for a loaded world's collision tables: the `&Bsp` address
-/// plus the lengths of the lumps the hull node tables derive from. A changelevel
-/// reparses the BSP (fresh address + lengths), so a mismatch reliably means the
-/// cached tables are stale and must be rebuilt — the same scheme the renderer's
-/// face caches use.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct HullFingerprint {
-    ptr: usize,
-    nodes_len: usize,
-    clipnodes_len: usize,
-    leafs_len: usize,
-    planes_len: usize,
-}
-
-impl HullFingerprint {
-    fn of(bsp: &Bsp) -> HullFingerprint {
-        HullFingerprint {
-            ptr: bsp as *const Bsp as usize,
-            nodes_len: bsp.nodes.len(),
-            clipnodes_len: bsp.clipnodes.len(),
-            leafs_len: bsp.leafs.len(),
-            planes_len: bsp.planes.len(),
-        }
-    }
-}
-
-/// The cached clip-node tables for one loaded world: hull 0 (synthesized from
-/// `bsp.nodes`) and the brush hull (from `bsp.clipnodes`, shared by hulls 1/2 and
-/// every SOLID_BSP submodel — only the head node differs per trace).
-struct HullTables {
-    fp: HullFingerprint,
-    hull0: std::rc::Rc<Vec<ClipNode>>,
-    brush: std::rc::Rc<Vec<ClipNode>>,
-}
-
-thread_local! {
-    /// Per-world cached clip-node tables, rebuilt only on a world change
-    /// (changelevel). Without this, every trace rebuilt the full (thousands of
-    /// entries) table from scratch — and the sim does hundreds of traces per tick.
-    static HULL_CACHE: std::cell::RefCell<Option<HullTables>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Get the cached `Rc` to the clip-node table for size class `which` (0 = hull-0
-/// world nodes; 1/2 = brush clipnodes), building + caching BOTH tables on the
-/// first call after a world change. The tables are pure, deterministic functions
-/// of `bsp`, so the shared `Rc` is byte-identical to a fresh per-call build.
-fn cached_clipnodes(bsp: &Bsp, which: usize) -> std::rc::Rc<Vec<ClipNode>> {
-    HULL_CACHE.with(|c| {
-        let mut slot = c.borrow_mut();
-        let fp = HullFingerprint::of(bsp);
-        let stale = match slot.as_ref() {
-            Some(t) => t.fp != fp,
-            None => true,
-        };
-        if stale {
-            *slot = Some(HullTables {
-                fp,
-                hull0: std::rc::Rc::new(build_hull0_clipnodes(bsp)),
-                brush: std::rc::Rc::new(build_brush_clipnodes(bsp)),
-            });
-        }
-        let t = slot.as_ref().expect("just initialised");
-        if which == 0 { t.hull0.clone() } else { t.brush.clone() }
-    })
-}
-
 /// Build one of the three world hulls (`which` in `0..=2`; any other value is
 /// clamped to `0`, the point hull). Mirrors how Quake precomputed
 /// `model->hulls[0..2]`:
@@ -221,7 +145,7 @@ fn cached_clipnodes(bsp: &Bsp, which: usize) -> std::rc::Rc<Vec<ClipNode>> {
 ///   At node `i`, child `nodes[i].children[k]` (an `i16`) is another node index
 ///   when `>= 0`, or a leaf when `< 0` (leaf index `-(child) - 1`); the leaf's
 ///   child becomes that leaf's `contents`. Head node is `models[0].headnode[0]`.
-/// * **Hull 1** (player, clip box `(-16,-16,-24)..(16,16,32)`): copies
+/// * **Hull 1** (player, clip box `(-16,-16,-24)..(16,16,32)`): borrows
 ///   `bsp.clipnodes` (children already encode contents when negative). Head node
 ///   is `models[0].headnode[1]`.
 /// * **Hull 2** (big monster, clip box `(-32,-32,-24)..(32,32,64)`): same nodes
@@ -242,7 +166,7 @@ pub fn build_hull<'a>(bsp: &'a Bsp, which: usize) -> Hull<'a> {
 /// Build a clip hull with the given `which` (clip-box size class, `0..=2`) and
 /// an explicit `headnode`. This is the shared body of [`build_hull`] and the
 /// SOLID_BSP submodel path ([`trace_submodel`]): hull 0 synthesizes its nodes
-/// from `bsp.nodes`, hulls 1/2 copy `bsp.clipnodes`, and the clip box is the
+/// from `bsp.nodes`, hulls 1/2 borrow `bsp.clipnodes`, and the clip box is the
 /// fixed player/monster size. [`build_hull`] is the model-0 specialization
 /// (`headnode = models[0].headnode[which]`); submodel traces pass
 /// `models[N].headnode[which]` instead. Node *contents* are identical between
@@ -256,61 +180,36 @@ fn build_hull_for_model<'a>(bsp: &'a Bsp, which: usize, headnode: i32) -> Hull<'
         _ => ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
     };
 
-    // The (large) node table is cached per-world and shared by every trace; this
-    // is an O(1) refcount bump after the first build, not a full rebuild.
-    let clipnodes = cached_clipnodes(bsp, which);
+    let clipnodes =
+        if which == 0 { ClipNodes::Point(&bsp.nodes, &bsp.leafs) } else { ClipNodes::Brush(&bsp.clipnodes) };
 
     Hull { clipnodes, planes: &bsp.planes, headnode, clip_mins, clip_maxs }
 }
 
-/// Synthesize hull-0 clip nodes from `bsp.nodes`. Each `i16` child that names a
-/// leaf (`< 0`, leaf index `-(child) - 1`) is replaced by that leaf's contents;
-/// a child naming another node (`>= 0`) is kept as a node index. Out-of-range
-/// references collapse to `CONTENTS_SOLID`.
-fn build_hull0_clipnodes(bsp: &Bsp) -> Vec<ClipNode> {
-    let mut out = Vec::with_capacity(bsp.nodes.len());
-    for node in &bsp.nodes {
-        let planenum = if node.planenum >= 0 { node.planenum as u32 } else { 0 };
-        let mut children = [CONTENTS_SOLID; 2];
-        for (k, slot) in children.iter_mut().enumerate() {
-            // node.children is [i16; 2]; index k in 0..2 is always in range.
-            let c = node.children.get(k).copied().unwrap_or(-1);
-            *slot = if c >= 0 {
-                // Another node — keep as a node index (validated at walk time).
-                i32::from(c)
-            } else {
-                // A leaf: leaf index = -(c) - 1; child becomes its contents.
-                let leafidx = (-i32::from(c) - 1) as usize;
-                bsp.leafs.get(leafidx).map(|l| l.contents).unwrap_or(CONTENTS_SOLID)
-            };
+/// Resolve the current node lazily. Sign-extend brush contents and convert
+/// point-hull leaf references to contents with a checked lookup.
+#[inline]
+fn node_and_plane<'h>(hull: &'h Hull, num: i32) -> Option<([i32; 2], &'h DPlane)> {
+    let i = num as usize;
+    let (planenum, children) = match hull.clipnodes {
+        ClipNodes::Point(nodes, leafs) => {
+            let node = nodes.get(i)?;
+            let children = node.children.map(|child| {
+                if child >= 0 {
+                    i32::from(child)
+                } else {
+                    let leaf = (-i32::from(child) - 1) as usize;
+                    leafs.get(leaf).map_or(CONTENTS_SOLID, |l| l.contents)
+                }
+            });
+            (node.planenum, children)
         }
-        out.push(ClipNode { planenum, children });
-    }
-    out
-}
-
-/// Copy `bsp.clipnodes` into the uniform [`ClipNode`] form. A non-negative child
-/// is a clipnode index; a negative child is already a `CONTENTS_*` value and is
-/// preserved verbatim (sign-extended from the on-disk `i16`).
-fn build_brush_clipnodes(bsp: &Bsp) -> Vec<ClipNode> {
-    let mut out = Vec::with_capacity(bsp.clipnodes.len());
-    for cn in &bsp.clipnodes {
-        let planenum = if cn.planenum >= 0 { cn.planenum as u32 } else { 0 };
-        let children = [i32::from(cn.children[0]), i32::from(cn.children[1])];
-        out.push(ClipNode { planenum, children });
-    }
-    out
-}
-
-/// Look up clip node `num` and resolve its plane; returns `None` (treat as
-/// solid) if either index is out of range.
-fn node_and_plane<'h>(hull: &'h Hull, num: i32) -> Option<(&'h ClipNode, &'h DPlane)> {
-    if num < 0 {
-        return None;
-    }
-    let node = hull.clipnodes.get(num as usize)?;
-    let plane = hull.planes.get(node.planenum as usize)?;
-    Some((node, plane))
+        ClipNodes::Brush(nodes) => {
+            let node = nodes.get(i)?;
+            (node.planenum, node.children.map(i32::from))
+        }
+    };
+    Some((children, hull.planes.get(planenum.max(0) as usize)?))
 }
 
 /// `SV_HullPointContents` — return the `CONTENTS_*` value for point `p`,
@@ -331,13 +230,13 @@ pub fn hull_point_contents(hull: &Hull, num: i32, p: Vec3) -> i32 {
         }
         budget -= 1;
 
-        let (node, plane) = match node_and_plane(hull, num) {
+        let (children, plane) = match node_and_plane(hull, num) {
             Some(np) => np,
             None => return CONTENTS_SOLID, // bad node number -> solid (was Sys_Error)
         };
 
         let d = hull.plane_distance(plane, p);
-        num = if d < 0.0 { node.children[1] } else { node.children[0] };
+        num = children[usize::from(d < 0.0)];
     }
     num
 }
@@ -350,130 +249,127 @@ pub fn hull_point_contents(hull: &Hull, num: i32, p: Vec3) -> i32 {
 ///
 /// This is a faithful port of the `#if 1` branch of the C function, including
 /// the `DIST_EPSILON` near-side bias and the "backup past solid" fixup loop.
-/// The C recursion is mirrored, with an explicit depth guard against malformed
-/// (cyclic) trees.
+/// Only split nodes need pending work. The traversal stays iterative even
+/// for deep or cyclic maps, avoiding recursion on the embedded task stack.
 pub fn recursive_hull_check(hull: &Hull, num: i32, p1f: f32, p2f: f32, p1: Vec3, p2: Vec3, trace: &mut Trace) -> bool {
-    recursive_hull_check_depth(hull, num, p1f, p2f, p1, p2, trace, 0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn recursive_hull_check_depth(
-    hull: &Hull,
-    num: i32,
-    p1f: f32,
-    p2f: f32,
-    p1: Vec3,
-    p2: Vec3,
-    trace: &mut Trace,
-    depth: u32,
-) -> bool {
-    // Guard against unbounded recursion on a malformed (cyclic) hull. Treat a
-    // too-deep descent as "blocked" without writing an impact plane.
-    if depth >= MAX_HULL_DEPTH {
-        return false;
+    #[derive(Clone, Copy)]
+    struct Split<'a> {
+        plane: &'a DPlane,
+        side: usize,
+        far: i32,
+        start: Vec3,
+        end: Vec3,
+        start_f: f32,
+        end_f: f32,
+        frac: f32,
     }
 
-    // ---- check for empty (leaf / contents) ----
-    if num < 0 {
-        if num != CONTENTS_SOLID {
+    // Most moves split only a few times. Deeper paths spill onto the heap.
+    let mut local = [None; 6];
+    let mut top = 0;
+    let mut spill = alloc::vec::Vec::new();
+    let (mut num, mut p1, mut p2, mut p1f, mut p2f) = (num, p1, p2, p1f, p2f);
+    let mut budget = hull.clipnodes.len().saturating_mul(2).max(1);
+    loop {
+        while num >= 0 {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            let Some((children, plane)) = node_and_plane(hull, num) else {
+                return false;
+            };
+            let t1 = hull.plane_distance(plane, p1);
+            let t2 = hull.plane_distance(plane, p2);
+            let side = usize::from(t1 < 0.0);
+            num = children[side];
+            if side == usize::from(t2 < 0.0) {
+                continue;
+            }
+
+            // Bias the split point towards the near side just as world.c does.
+            let bias = if side == 0 { -DIST_EPSILON } else { DIST_EPSILON };
+            let frac = ((t1 + bias) / (t1 - t2)).clamp(0.0, 1.0);
+            let split =
+                Split { plane, side, far: children[side ^ 1], start: p1, end: p2, start_f: p1f, end_f: p2f, frac };
+            if top < local.len() {
+                local[top] = Some(split);
+                top += 1;
+            } else {
+                spill.push(split);
+            }
+            p2f = p1f + (p2f - p1f) * frac;
+            p2 = core::array::from_fn(|i| p1[i] + frac * (p2[i] - p1[i]));
+        }
+
+        if num == CONTENTS_SOLID {
+            trace.startsolid = true;
+        } else {
             trace.allsolid = false;
             if num == CONTENTS_EMPTY {
                 trace.inopen = true;
             } else {
                 trace.inwater = true;
             }
-        } else {
-            trace.startsolid = true;
         }
-        return true; // empty
-    }
 
-    // ---- find the point distances ----
-    let (node, plane) = match node_and_plane(hull, num) {
-        Some(np) => np,
-        // C: Sys_Error("bad node number"). Stay total: treat as blocked.
-        None => return false,
-    };
-    let children = node.children;
-    let plane_normal = plane.normal;
-    let plane_dist = plane.dist;
-
-    let t1 = hull.plane_distance(plane, p1);
-    let t2 = hull.plane_distance(plane, p2);
-
-    // Both endpoints on the front side -> recurse child 0.
-    if t1 >= 0.0 && t2 >= 0.0 {
-        return recursive_hull_check_depth(hull, children[0], p1f, p2f, p1, p2, trace, depth + 1);
-    }
-    // Both endpoints on the back side -> recurse child 1.
-    if t1 < 0.0 && t2 < 0.0 {
-        return recursive_hull_check_depth(hull, children[1], p1f, p2f, p1, p2, trace, depth + 1);
-    }
-
-    // ---- the segment crosses the plane: split it ----
-    // Put the crosspoint DIST_EPSILON on the near side.
-    let denom = t1 - t2;
-    let mut frac = if denom != 0.0 {
-        if t1 < 0.0 { (t1 + DIST_EPSILON) / denom } else { (t1 - DIST_EPSILON) / denom }
-    } else {
-        // t1 == t2 cannot reach here (signs would match), but stay total.
-        0.0
-    };
-    // C: `if (frac < 0) frac = 0; if (frac > 1) frac = 1;` — clamp is identical
-    // (NaN passes through both forms unchanged).
-    frac = frac.clamp(0.0, 1.0);
-
-    let mut midf = p1f + (p2f - p1f) * frac;
-    let mut mid: Vec3 =
-        [p1[0] + frac * (p2[0] - p1[0]), p1[1] + frac * (p2[1] - p1[1]), p1[2] + frac * (p2[2] - p1[2])];
-
-    // side = (t1 < 0): the side p1 is on. We descend the near side first.
-    let side = (t1 < 0.0) as usize;
-    let near = children[side];
-    let far = children[side ^ 1];
-
-    // Move up to the node (near side, p1..mid).
-    if !recursive_hull_check_depth(hull, near, p1f, midf, p1, mid, trace, depth + 1) {
-        return false;
-    }
-
-    // If the far side isn't solid, continue the trace past the node.
-    if hull_point_contents(hull, far, mid) != CONTENTS_SOLID {
-        return recursive_hull_check_depth(hull, far, midf, p2f, mid, p2, trace, depth + 1);
-    }
-
-    // Never got out of the solid area.
-    if trace.allsolid {
-        return false;
-    }
-
-    // ---- the far side of the node is solid: this is the impact point ----
-    if side == 0 {
-        trace.plane_normal = plane_normal;
-        trace.plane_dist = plane_dist;
-    } else {
-        trace.plane_normal = [-plane_normal[0], -plane_normal[1], -plane_normal[2]];
-        trace.plane_dist = -plane_dist;
-    }
-
-    // "shouldn't really happen, but does occasionally": back the impact point
-    // out of any residual solid by stepping the fraction back 0.1 at a time.
-    while hull_point_contents(hull, hull.headnode, mid) == CONTENTS_SOLID {
-        frac -= 0.1;
-        if frac < 0.0 {
-            trace.fraction = midf;
-            trace.endpos = mid;
-            // C: Con_DPrintf("backup past 0\n");
+        let split = if let Some(split) = spill.pop() {
+            split
+        } else if top != 0 {
+            top -= 1;
+            let Some(next) = local[top].take() else { return false };
+            next
+        } else {
+            return true;
+        };
+        let mut mid = p2;
+        let mut midf = p2f;
+        p2 = split.end;
+        p2f = split.end_f;
+        if hull_point_contents(hull, split.far, mid) != CONTENTS_SOLID {
+            num = split.far;
+            p1 = mid;
+            p1f = midf;
+            continue;
+        }
+        if trace.allsolid {
             return false;
         }
-        midf = p1f + (p2f - p1f) * frac;
-        mid = [p1[0] + frac * (p2[0] - p1[0]), p1[1] + frac * (p2[1] - p1[1]), p1[2] + frac * (p2[2] - p1[2])];
+        let plane_normal = split.plane.normal;
+        let plane_dist = split.plane.dist;
+        let side = split.side;
+        let mut frac = split.frac;
+        p1 = split.start;
+        p1f = split.start_f;
+
+        // ---- the far side of the node is solid: this is the impact point ----
+        if side == 0 {
+            trace.plane_normal = plane_normal;
+            trace.plane_dist = plane_dist;
+        } else {
+            trace.plane_normal = [-plane_normal[0], -plane_normal[1], -plane_normal[2]];
+            trace.plane_dist = -plane_dist;
+        }
+
+        // "shouldn't really happen, but does occasionally": back the impact point
+        // out of any residual solid by stepping the fraction back 0.1 at a time.
+        while hull_point_contents(hull, hull.headnode, mid) == CONTENTS_SOLID {
+            frac -= 0.1;
+            if frac < 0.0 {
+                trace.fraction = midf;
+                trace.endpos = mid;
+                // C: Con_DPrintf("backup past 0\n");
+                return false;
+            }
+            midf = p1f + (p2f - p1f) * frac;
+            mid = [p1[0] + frac * (p2[0] - p1[0]), p1[1] + frac * (p2[1] - p1[1]), p1[2] + frac * (p2[2] - p1[2])];
+        }
+
+        trace.fraction = midf;
+        trace.endpos = mid;
+
+        return false;
     }
-
-    trace.fraction = midf;
-    trace.endpos = mid;
-
-    false
 }
 
 /// `SV_PointContents` — the contents of point `p` in the world, walking hull 0
@@ -655,7 +551,7 @@ pub fn clip_box(
         // +face; moving in -d it is the reverse.
         let mut sign = -1.0f32;
         if t1 > t2 {
-            std::mem::swap(&mut t1, &mut t2);
+            core::mem::swap(&mut t1, &mut t2);
             sign = 1.0;
         }
         // `t1 == 0` with no entry yet: the start sits exactly on a max face
@@ -852,7 +748,8 @@ pub fn fly_move(bsp: &Bsp, origin: Vec3, mins: Vec3, maxs: Vec3, velocity: Vec3,
     let mut velocity = velocity;
     let primal = velocity;
     let mut original = velocity;
-    let mut planes: Vec<Vec3> = Vec::with_capacity(MAX_CLIP_PLANES);
+    let mut normals = [[0.0; 3]; MAX_CLIP_PLANES];
+    let mut count = 0;
     let mut blocked = 0;
     let mut on_ground = false;
     let mut time_left = dt;
@@ -875,7 +772,7 @@ pub fn fly_move(bsp: &Bsp, origin: Vec3, mins: Vec3, maxs: Vec3, velocity: Vec3,
         if trace.fraction > 0.0 {
             origin = trace.endpos;
             original = velocity;
-            planes.clear();
+            count = 0;
         }
         if trace.fraction == 1.0 {
             break; // moved the whole way
@@ -892,10 +789,12 @@ pub fn fly_move(bsp: &Bsp, origin: Vec3, mins: Vec3, maxs: Vec3, velocity: Vec3,
 
         time_left -= time_left * trace.fraction;
 
-        if planes.len() >= MAX_CLIP_PLANES {
+        if count >= MAX_CLIP_PLANES {
             return MoveResult { origin, velocity: [0.0; 3], blocked: 3, on_ground };
         }
-        planes.push(n);
+        normals[count] = n;
+        count += 1;
+        let planes = &normals[..count];
 
         // Find a velocity that parallels every clip plane.
         let mut chosen: Option<Vec3> = None;
@@ -977,6 +876,8 @@ pub fn walk_move(bsp: &Bsp, origin: Vec3, mins: Vec3, maxs: Vec3, wishvel: Vec3,
 mod tests {
     use super::*;
     use crate::bsp::{DPlane, PLANE_X};
+    #[cfg(not(feature = "std"))]
+    use crate::prelude::*;
 
     /// Build a one-plane hull by hand: clipnode 0 splits on an axial +X plane at
     /// `x == dist`. The front side (child 0, `x >= dist`) is `CONTENTS_EMPTY`;
@@ -984,12 +885,50 @@ mod tests {
     /// by the caller (so the borrow outlives the hull).
     fn one_plane_hull(planes: &[DPlane]) -> Hull<'_> {
         Hull {
-            clipnodes: std::rc::Rc::new(vec![ClipNode { planenum: 0, children: [CONTENTS_EMPTY, CONTENTS_SOLID] }]),
+            clipnodes: ClipNodes::Brush(&[DClipNode {
+                planenum: 0,
+                children: [CONTENTS_EMPTY as i16, CONTENTS_SOLID as i16],
+            }]),
             planes,
             headnode: 0,
             clip_mins: [0.0, 0.0, 0.0],
             clip_maxs: [0.0, 0.0, 0.0],
         }
+    }
+
+    #[test]
+    fn deep_hull_crossings_resume_in_order_and_cycles_terminate() {
+        // Successively traverse eight parallel splits. The deepest two exceed
+        // the inline stack. Only the outermost split borders solid.
+        let planes: Vec<_> =
+            (0..8).map(|i| DPlane { normal: [1.0, 0.0, 0.0], dist: i as f32, ptype: PLANE_X }).collect();
+        let mut nodes: Vec<_> = (0..8)
+            .map(|i| DClipNode {
+                planenum: i,
+                children: [
+                    if i == 7 { CONTENTS_EMPTY as i16 } else { i as i16 + 1 },
+                    if i == 0 { CONTENTS_SOLID as i16 } else { CONTENTS_EMPTY as i16 },
+                ],
+            })
+            .collect();
+        let trace = |nodes: &[DClipNode]| {
+            let hull = Hull {
+                clipnodes: ClipNodes::Brush(nodes),
+                planes: &planes,
+                headnode: 0,
+                clip_mins: [0.0; 3],
+                clip_maxs: [0.0; 3],
+            };
+            let end = [-2.0, 0.0, 0.0];
+            let mut trace = init_trace(end);
+            assert!(!recursive_hull_check(&hull, 0, 0.0, 1.0, [10.0, 0.0, 0.0], end, &mut trace));
+            trace
+        };
+        let hit = trace(&nodes);
+        assert!(hit.inopen && !hit.allsolid);
+        assert!((hit.endpos[0] - DIST_EPSILON).abs() < 1e-5);
+        nodes[0].children[0] = 0;
+        assert!(trace(&nodes).allsolid);
     }
 
     fn x_plane(dist: f32) -> Vec<DPlane> {
@@ -1007,7 +946,7 @@ mod tests {
     /// id's.
     #[test]
     fn a_point_on_a_slanted_plane_lands_on_ids_side() {
-        let s = std::f32::consts::FRAC_1_SQRT_2; // 0.70710677, as the bsp stores it
+        let s = core::f32::consts::FRAC_1_SQRT_2; // 0.70710677, as the bsp stores it
         for (normal, dist, p) in [
             ([s, -s, 0.0], 950.3515_f32, [1200.0, -144.0, -146.0]), // hip1m1 plane 1204
             ([s, s, 0.0], -124.45079_f32, [-208.0, 32.0, -418.0]),  // hip3m1 plane 1526
@@ -1095,7 +1034,7 @@ mod tests {
         let planes = x_plane(0.0);
         // Clipnode 0 points at a non-existent node index 5 on its front side.
         let hull = Hull {
-            clipnodes: std::rc::Rc::new(vec![ClipNode { planenum: 0, children: [5, CONTENTS_SOLID] }]),
+            clipnodes: ClipNodes::Brush(&[DClipNode { planenum: 0, children: [5, CONTENTS_SOLID as i16] }]),
             planes: &planes,
             headnode: 0,
             clip_mins: [0.0, 0.0, 0.0],

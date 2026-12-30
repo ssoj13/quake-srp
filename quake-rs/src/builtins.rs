@@ -35,6 +35,8 @@
 //! paths", P7/B4).
 
 use crate::error::{ProgramError, Result};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::vm::{Builtin, Vm};
 
 /// `PF_Fixme`: an unimplemented builtin. The C version calls `PR_RunError`
@@ -182,7 +184,7 @@ fn pf_vectoyaw(vm: &mut Vm) -> Result<()> {
     let yaw = if v[1] == 0.0 && v[0] == 0.0 {
         0.0
     } else {
-        let deg = (f64::from(v[1])).atan2(f64::from(v[0])) * 180.0 / std::f64::consts::PI;
+        let deg = (f64::from(v[1])).atan2(f64::from(v[0])) * 180.0 / core::f64::consts::PI;
         let mut y = deg as i32 as f32; // (int) truncation toward zero, like C
         if y < 0.0 {
             y += 360.0;
@@ -206,7 +208,7 @@ fn pf_vectoangles(vm: &mut Vm) -> Result<()> {
         yaw = 0.0;
         pitch = if v[2] > 0.0 { 90.0 } else { 270.0 };
     } else {
-        let ydeg = (f64::from(v[1])).atan2(f64::from(v[0])) * 180.0 / std::f64::consts::PI;
+        let ydeg = (f64::from(v[1])).atan2(f64::from(v[0])) * 180.0 / core::f64::consts::PI;
         let mut y = ydeg as i32 as f32;
         if y < 0.0 {
             y += 360.0;
@@ -214,7 +216,7 @@ fn pf_vectoangles(vm: &mut Vm) -> Result<()> {
         yaw = y;
 
         let forward = (f64::from(v[0]) * f64::from(v[0]) + f64::from(v[1]) * f64::from(v[1])).sqrt();
-        let pdeg = (f64::from(v[2])).atan2(forward) * 180.0 / std::f64::consts::PI;
+        let pdeg = (f64::from(v[2])).atan2(forward) * 180.0 / core::f64::consts::PI;
         let mut p = pdeg as i32 as f32;
         if p < 0.0 {
             p += 360.0;
@@ -846,8 +848,8 @@ mod tests {
         let again: Vec<f32> = (0..1000).map(|_| draw(&mut b)).collect();
         assert_eq!(seq, again, "a fresh VM repeats the sequence");
         // Handed one session's streams, two VMs continue one sequence.
-        let session = std::rc::Rc::new(crate::qrand::QRand::new());
-        a.set_rand(std::rc::Rc::clone(&session));
+        let session = alloc::rc::Rc::new(crate::qrand::QRand::new());
+        a.set_rand(alloc::rc::Rc::clone(&session));
         b.set_rand(session);
         assert_eq!([draw(&mut a), draw(&mut b)], [seq[0], seq[1]], "one shared sequence");
     }

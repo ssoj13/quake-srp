@@ -4,11 +4,15 @@
 //! host loop or aborts) on any malformed input. We return a structured error
 //! instead so loaders compose and callers can recover.
 
-use std::fmt;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
+use core::fmt;
 
 #[derive(Debug)]
 pub enum QError {
     /// An underlying I/O failure (file open/read/seek).
+    #[cfg(feature = "std")]
     Io(std::io::Error),
     /// Ran off the end of the buffer while decoding `context`.
     Truncated { context: &'static str, need: usize, have: usize },
@@ -44,7 +48,7 @@ impl From<ProgramError> for QError {
 }
 
 /// Crate-wide result alias.
-pub type Result<T> = std::result::Result<T, QError>;
+pub type Result<T> = core::result::Result<T, QError>;
 
 impl QError {
     /// Convenience constructor for [`QError::Invalid`].
@@ -56,6 +60,7 @@ impl QError {
 impl fmt::Display for QError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "std")]
             QError::Io(e) => write!(f, "io error: {e}"),
             QError::Truncated { context, need, have } => {
                 write!(f, "truncated while reading {context}: need {need} byte(s), {have} available")
@@ -69,6 +74,10 @@ impl fmt::Display for QError {
     }
 }
 
+#[cfg(not(feature = "std"))]
+impl core::error::Error for QError {}
+
+#[cfg(feature = "std")]
 impl std::error::Error for QError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -78,6 +87,7 @@ impl std::error::Error for QError {
     }
 }
 
+#[cfg(feature = "std")]
 impl From<std::io::Error> for QError {
     fn from(e: std::io::Error) -> Self {
         QError::Io(e)

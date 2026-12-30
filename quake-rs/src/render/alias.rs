@@ -12,6 +12,8 @@ use super::stats::Profiler;
 use super::{Camera, Frame, ViewGeom, horizontal_fov, nearest_index};
 use crate::bsp::Bsp;
 use crate::math::{Vec3, dot};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 // ---------------------------------------------------------------------------
 // Alias (MDL) models rendered into the world scene
@@ -299,8 +301,9 @@ struct AliasEntity<'a> {
     /// `r_lerpmodels`: see [`ModelInstance::blend`].
     blend: Option<(usize, f32)>,
     skinnum: i32,
-    /// The flat palette index for a model without a usable skin (port fallback).
-    color: u8,
+    /// Resolve the flat fallback only for visible models with no usable skin.
+    palette: &'a super::Palette,
+    color: [u8; 3],
 }
 
 /// `R_ConcatTransforms` (mathlib.c).
@@ -571,7 +574,7 @@ impl AliasSetup<'_> {
         st: &crate::mdl::StVert,
     ) -> ClipVert {
         let pos = match prev {
-            Some((pv, frac)) => std::array::from_fn(|i| {
+            Some((pv, frac)) => core::array::from_fn(|i| {
                 let (p, c) = (f32::from(pv.v[i]), f32::from(tv.v[i]));
                 p + (c - p) * frac
             }),
@@ -707,11 +710,11 @@ fn alias_prepare<'a>(
         skinwidth,
         seamfixup: (skinwidth >> 1) << 16,
         colormap: colormap.filter(|cm| cm.len() >= COLORMAP_LEN),
-        flat: ent.color,
+        flat: if skin.is_some() { 0 } else { nearest_index(ent.palette, ent.color) },
     };
     let n = verts.len().min(mdl.stverts.len());
     let mut fverts: Vec<FinalVert> = Vec::with_capacity(n);
-    let mut aux: Vec<[f32; 3]> = Vec::with_capacity(n);
+    let mut aux: Vec<[f32; 3]> = Vec::with_capacity(if trivial_accept == 0 { n } else { 0 });
     for (i, (tv, st)) in verts.iter().zip(mdl.stverts.iter()).enumerate() {
         let prev = blend.as_ref().and_then(|(pv, frac)| pv.get(i).map(|p| (p, *frac)));
         let (mut fv, av) = setup.final_vert(tv, prev, st);
@@ -729,11 +732,15 @@ fn alias_prepare<'a>(
             fv.flags |= view.xy_flags(fv.v[0], fv.v[1]);
         }
         fverts.push(fv);
-        aux.push(av);
+        if trivial_accept == 0 {
+            aux.push(av);
+        }
     }
     let vert = |i: i32| usize::try_from(i).ok().filter(|&i| i < fverts.len());
     let mut points = Vec::new();
-    let mut tris = Vec::with_capacity(mdl.triangles.len());
+    // Most closed meshes have at most half their faces pointing at the eye.
+    let capacity = if cfg!(feature = "std") { mdl.triangles.len() } else { mdl.triangles.len().div_ceil(2) };
+    let mut tris = Vec::with_capacity(capacity);
     if trivial_accept != 0 {
         // R_AliasPrepareUnclippedPoints: D_PolysetDrawFinalVerts' points
         // (those inside the view), then the triangles.
@@ -748,11 +755,12 @@ fn alias_prepare<'a>(
             if let (Some(a), Some(b), Some(c)) =
                 (vert(tri.vertindex[0]), vert(tri.vertindex[1]), vert(tri.vertindex[2]))
             {
-                tris.push(PolyTri { v: [fverts[a], fverts[b], fverts[c]], facesfront: tri.facesfront != 0 });
+                emit_triangle(&mut tris, [fverts[a], fverts[b], fverts[c]], tri.facesfront != 0);
             }
         }
     } else {
-        // R_AliasPreparePoints: clip and draw each triangle.
+        // R_AliasPreparePoints: reuse both polygon buffers across all clipping planes and faces.
+        let mut scratch = [Vec::new(), Vec::new()];
         for tri in &mdl.triangles {
             let (Some(a), Some(b), Some(c)) = (vert(tri.vertindex[0]), vert(tri.vertindex[1]), vert(tri.vertindex[2]))
             else {
@@ -765,14 +773,40 @@ fn alias_prepare<'a>(
                 continue; // completely clipped
             }
             if any & (ALIAS_XY_CLIP_MASK | ALIAS_Z_CLIP) == 0 {
-                tris.push(PolyTri { v: pfv, facesfront: tri.facesfront != 0 });
+                emit_triangle(&mut tris, pfv, tri.facesfront != 0);
             } else {
-                alias_clip_triangle(&mut tris, &setup, view, pfv, [aux[a], aux[b], aux[c]], tri.facesfront != 0);
+                alias_clip_triangle(
+                    &mut tris,
+                    &setup,
+                    view,
+                    pfv,
+                    [aux[a], aux[b], aux[c]],
+                    tri.facesfront != 0,
+                    &mut scratch,
+                );
             }
         }
     }
     let reach = screen_box(points.iter().chain(tris.iter().flat_map(|t| &t.v)));
     Some(AliasDraw { setup, points, tris, reach })
+}
+
+/// On small targets discard back faces and zero-area triangles before storing
+/// 3 full vertices per face and visiting them again in each render band.
+/// Match PolyFramebuffer::polyset_draw *after* clipping and integer rounding.
+/// Desktop keeps all triangles for the x-ray capture.
+#[inline]
+fn emit_triangle(tris: &mut Vec<PolyTri>, v: [FinalVert; 3], facesfront: bool) {
+    #[cfg(not(feature = "std"))]
+    {
+        let denom = (v[0].v[1] - v[1].v[1])
+            .wrapping_mul(v[0].v[0] - v[2].v[0])
+            .wrapping_sub((v[0].v[0] - v[1].v[0]).wrapping_mul(v[0].v[1] - v[2].v[1]));
+        if denom >= 0 {
+            return;
+        }
+    }
+    tris.push(PolyTri { v, facesfront });
 }
 
 /// A clipped-polygon vertex: the final vertex and its view-space position.
@@ -781,12 +815,14 @@ type ClipVert = (FinalVert, [f32; 3]);
 /// `R_AliasClip` (r_aclip.c): clip the polygon `input` against one out-code
 /// `flag`, the new vertices from `clip`, each given fresh xy out-codes.
 fn alias_clip(
-    input: &[ClipVert],
+    input: &mut Vec<ClipVert>,
+    out: &mut Vec<ClipVert>,
     flag: i32,
     view: &AliasView,
     clip: &dyn Fn(&ClipVert, &ClipVert) -> FinalVert,
-) -> Vec<ClipVert> {
-    let mut out = Vec::with_capacity(input.len() + 2);
+) {
+    out.clear();
+    out.reserve(input.len() + 2);
     let count = input.len();
     let mut j = count.wrapping_sub(1);
     for i in 0..count {
@@ -806,7 +842,7 @@ fn alias_clip(
         }
         j = i;
     }
-    out
+    core::mem::swap(input, out);
 }
 
 /// The screen-edge clips of r_aclip.c (`R_Alias_clip_left` and friends): the
@@ -835,17 +871,17 @@ fn alias_clip_triangle(
     pfv: [FinalVert; 3],
     aux: [[f32; 3]; 3],
     facesfront: bool,
+    scratch: &mut [Vec<ClipVert>; 2],
 ) {
+    let [poly, out] = scratch;
+    poly.clear();
     // copy vertexes and fix seam texture coordinates
-    let mut poly: Vec<ClipVert> = (0..3)
-        .map(|i| {
-            let mut v = pfv[i];
-            if !facesfront && (v.flags & ALIAS_ONSEAM) != 0 {
-                v.v[2] += setup.seamfixup;
-            }
-            (v, aux[i])
-        })
-        .collect();
+    for (mut v, av) in pfv.into_iter().zip(aux) {
+        if !facesfront && (v.flags & ALIAS_ONSEAM) != 0 {
+            v.v[2] += setup.seamfixup;
+        }
+        poly.push((v, av));
+    }
     let mut clipflags = pfv[0].flags | pfv[1].flags | pfv[2].flags;
     if clipflags & ALIAS_Z_CLIP != 0 {
         // R_Alias_clip_z: interpolate in view space to the plane, then project.
@@ -861,7 +897,7 @@ fn alias_clip_triangle(
             alias_project(&mut out, avout, view, setup.ziscale);
             out
         };
-        poly = alias_clip(&poly, ALIAS_Z_CLIP, view, &clip_z);
+        alias_clip(poly, out, ALIAS_Z_CLIP, view, &clip_z);
         if poly.is_empty() {
             return;
         }
@@ -876,7 +912,7 @@ fn alias_clip_triangle(
     for (flag, axis, bound) in edges {
         if clipflags & flag != 0 {
             let clip = |a: &ClipVert, b: &ClipVert| alias_clip_screen(&a.0, &b.0, axis, bound);
-            poly = alias_clip(&poly, flag, view, &clip);
+            alias_clip(poly, out, flag, view, &clip);
             if poly.is_empty() {
                 return;
             }
@@ -888,7 +924,7 @@ fn alias_clip_triangle(
         v.flags = 0;
     }
     for i in 1..poly.len().saturating_sub(1) {
-        tris.push(PolyTri { v: [poly[0].0, poly[i].0, poly[i + 1].0], facesfront });
+        emit_triangle(tris, [poly[0].0, poly[i].0, poly[i + 1].0], facesfront);
     }
 }
 
@@ -914,7 +950,8 @@ pub(super) fn prepare_alias_model<'a>(
         frame: inst.frame,
         blend: inst.blend,
         skinnum: inst.skinnum,
-        color: nearest_index(scene.palette, inst.color),
+        palette: scene.palette,
+        color: inst.color,
     };
     prof.add(|s| s.alias_models += 1);
     let trivial_accept = alias_check_bbox(&view, &ent)?;
@@ -1049,7 +1086,8 @@ pub(super) fn prepare_viewmodel<'a>(frame: &Frame<'_, 'a>, vm: &Viewmodel<'a>) -
         frame: vm.frame,
         blend: vm.blend,
         skinnum: 0,
-        color: nearest_index(scene.palette, [180, 180, 180]),
+        palette: scene.palette,
+        color: [180, 180, 180],
     };
     let light = alias_entity_light(scene.world, origin, scene.light_styles, frame.torches, scene.dlights, true);
     // `cl.viewent`'s syncbase is 0.
@@ -1849,6 +1887,7 @@ mod tests {
     /// luxel under it as it moves — id's light with the extra off or the
     /// torch still, the floor's change with it on — on e1m2's floor before
     /// the arch's two flames (when id's pak is here).
+    #[cfg(feature = "std")]
     #[test]
     fn a_model_by_a_torch_flickers_with_the_floor() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");

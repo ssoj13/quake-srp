@@ -58,6 +58,8 @@
 
 use crate::bsp::{Bsp, CONTENTS_SOLID, DFace, TEX_SPECIAL};
 use crate::math::{Vec3, add, cross, dot, mul_add, normalize, scale, sub};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::server::{LerpLightStyles, Tokenizer, lightstyle_value_at};
 
 use super::light::{STYLE_NONE, surface_extents};
@@ -237,7 +239,7 @@ impl Torch {
             let value = lightstyle_value_at(v.pattern, tenths * f64::from(v.rate) + f64::from(self.phases[k]), lerp);
             swing += value as f32 / self.means[k] - 1.0;
         }
-        strength.value() * f.depth * swing * std::f32::consts::FRAC_1_SQRT_2
+        strength.value() * f.depth * swing * core::f32::consts::FRAC_1_SQRT_2
     }
 }
 
@@ -404,7 +406,7 @@ impl TorchSet {
         (self.torches.len(), self.faces.iter().map(|l| l.len()).sum())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "std"))]
     pub(super) fn torches(&self) -> &[Torch] {
         &self.torches
     }
@@ -1035,6 +1037,7 @@ mod tests {
     /// but along a shadow's edge, where a luxel 16 units off is lit and the
     /// lightmap's interpolation carries some of it over (as the bake does):
     /// 3.5% of the arch's flickering pixels, a line along each shadow's edge.
+    #[cfg(feature = "std")]
     #[test]
     fn no_light_through_walls_in_the_reviews_worst_view() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");
@@ -1242,6 +1245,7 @@ mod tests {
     /// id's maps: e1m2's 24 steady torches and flames all light faces; start's
     /// 19 flickering wall torches (styles 1 and 6) are left to their styles,
     /// its 22 steady ones flicker; e1m1 has none.
+    #[cfg(feature = "std")]
     #[test]
     fn ids_maps_steady_torches() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quake-data/ID1/PAK0.PAK");

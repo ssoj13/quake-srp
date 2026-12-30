@@ -291,18 +291,27 @@ impl RenderStats {
 #[derive(Default)]
 pub(super) struct Profiler {
     /// The counters, `Some` while profiling.
+    #[cfg(feature = "std")]
     stats: Option<RenderStats>,
+    // Keep the counter block off the embedded stack. Normal
+    // frames do not allocate it at all.
+    #[cfg(not(feature = "std"))]
+    stats: Option<alloc::boxed::Box<RenderStats>>,
 }
 
 impl Profiler {
     /// Turn profiling on with every counter at zero.
     pub(super) fn begin(&mut self) {
-        self.stats = Some(RenderStats::ZERO);
+        self.stats = Some(Default::default());
     }
 
     /// Turn profiling off and return what it counted (zeros if it was off).
     pub(super) fn end(&mut self) -> RenderStats {
-        self.stats.take().unwrap_or(RenderStats::ZERO)
+        #[cfg(feature = "std")]
+        let stats = self.stats.take();
+        #[cfg(not(feature = "std"))]
+        let stats = self.stats.take().map(|s| *s);
+        stats.unwrap_or(RenderStats::ZERO)
     }
 
     /// Whether the profiler is counting.
@@ -322,7 +331,7 @@ impl Profiler {
     /// A profiler for a band's passes: on if this one is, its counters at
     /// zero ([`Profiler::absorb`] adds them back).
     pub(super) fn for_band(&self) -> Profiler {
-        Profiler { stats: self.stats.map(|_| RenderStats::ZERO) }
+        Profiler { stats: self.stats.as_ref().map(|_| Default::default()) }
     }
 
     /// Add what a band's profiler ([`Profiler::for_band`]) counted.
@@ -334,8 +343,28 @@ impl Profiler {
 
     /// A timestamp for a phase timer, only while profiling (so the game never
     /// reads a clock).
+    #[cfg(feature = "std")]
     #[inline]
     pub(super) fn now(&self) -> Option<std::time::Instant> {
         self.on().then(std::time::Instant::now)
+    }
+
+    // Bare metal has no monotonic clock in core. Keep counters, and let
+    // the caller time the frame with its board clock.
+    #[cfg(not(feature = "std"))]
+    #[inline]
+    pub(super) fn now(&self) -> Option<NoClock> {
+        None
+    }
+}
+
+#[cfg(not(feature = "std"))]
+#[derive(Clone, Copy)]
+pub(super) enum NoClock {}
+
+#[cfg(not(feature = "std"))]
+impl NoClock {
+    pub(super) fn elapsed(self) -> core::time::Duration {
+        match self {}
     }
 }

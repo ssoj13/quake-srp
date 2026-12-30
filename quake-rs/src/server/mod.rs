@@ -57,13 +57,16 @@
 //!   of the VM for the duration of a single trace / contents query, never across
 //!   an [`Vm::execute`] call (which itself reaches the host via `with_host`).
 
-use std::collections::HashMap;
+use crate::collections::HashMap;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 
 use crate::Result;
 use crate::bsp::Bsp;
 use crate::math::Vec3;
 use crate::stepping::Stepping;
 use crate::vm::{Glb, GlobalOfs, Host, HostTrace, Vm};
+use alloc::rc::Rc;
 
 mod host;
 mod lightstyle;
@@ -259,7 +262,7 @@ impl EntFlags {
     }
 }
 
-impl std::ops::BitOr for EntFlags {
+impl core::ops::BitOr for EntFlags {
     type Output = EntFlags;
 
     fn bitor(self, other: EntFlags) -> EntFlags {
@@ -389,7 +392,7 @@ fn parm_global_name(i: usize) -> String {
 /// 0 of `sv.model_precache` / `sv.sound_precache` for `NULL`); real names start
 /// at index 1.
 pub struct WorldModel {
-    bsp: Bsp,
+    bsp: Rc<Bsp>,
     precache_models: Vec<String>,
     precache_sounds: Vec<String>,
     /// Optional pak, used to resolve the bounds of the model files (alias
@@ -401,7 +404,7 @@ pub struct WorldModel {
     /// `"progs/player.mdl"` -> ±16, `"progs/s_explod.spr"` (56x56) -> ±28,
     /// `"maps/b_explob.bsp"` -> `(0,0,0)..(32,32,64)`. Filled by
     /// [`precache_model`] so `setmodel` finds them.
-    model_bounds: std::collections::HashMap<String, (Vec3, Vec3)>,
+    model_bounds: HashMap<String, (Vec3, Vec3)>,
     /// What this server's QuakeC sent out, until the server drains it (see
     /// [`Outbox`]). It lives here, on the [`Host`], because that is what a
     /// builtin can reach ([`Vm::with_host`]).
@@ -450,14 +453,14 @@ impl WorldModel {
     /// sprites, the `b_*.bsp` boxes) can be resolved for `setmodel`. The
     /// interactive engines (wasm, quaketool) pass `Some(pak)`; tests pass
     /// `None` and keep the zero-box fallback.
-    pub fn with_pak(bsp: Bsp, pak: Option<crate::pak::Pak>) -> WorldModel {
+    pub fn with_pak(bsp: impl Into<Rc<Bsp>>, pak: Option<crate::pak::Pak>) -> WorldModel {
         let registered = pak.as_ref().is_some_and(crate::common::is_registered);
         let mut w = WorldModel {
-            bsp,
+            bsp: bsp.into(),
             precache_models: vec![String::new()],
             precache_sounds: vec![String::new()],
             pak,
-            model_bounds: std::collections::HashMap::new(),
+            model_bounds: HashMap::new(),
             outbox: Outbox::default(),
             cvars: ServerCvars { registered, ..ServerCvars::default() },
         };

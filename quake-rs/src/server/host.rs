@@ -18,7 +18,9 @@
 //! model, the commands in its [`Outbox`] — and the front-end (wasm shell,
 //! quaketool) plays `Host_Frame`'s part through the `Server` methods below.
 
-use std::rc::Rc;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+use alloc::rc::Rc;
 
 use super::{NUM_SPAWN_PARMS, Outbox, SETTLE_FRAMETIME, SV_GRAVITY, Server, SysFn, UserCmd};
 use crate::Result;

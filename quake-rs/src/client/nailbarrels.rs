@@ -43,7 +43,7 @@
 //! owner nor its launch to tell the player's nails by. The demos are drawn as
 //! id's.
 
-use std::collections::HashMap;
+use crate::collections::HashMap;
 
 use crate::math::{Vec3, angle_vectors, dot, mul_add, normalize, sub};
 
@@ -242,6 +242,7 @@ impl NailLaunches {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     const NO_WALLS: fn(Vec3, Vec3) -> Vec3 = |_, to| to;
 

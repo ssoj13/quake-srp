@@ -28,13 +28,15 @@
 //!   `ent_index*entityfields + field_ofs`. This re-encodes the C's byte-offset
 //!   pointer (`(byte*)&ed->v + ofs - (byte*)sv.edicts`) and round-trips
 //!   identically under our layout.
-//! * **Strings** are a `Vec<u8>` heap initialised from `progs.strings`.
+//! * **Strings** use the program bytes followed by an append-only heap.
 //!   [`Vm::intern`] appends `"s\0"` and returns the byte offset (a `string_t`),
 //!   once per distinct text; [`Vm::string`] reads a NUL-terminated string from
 //!   an offset.
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use crate::collections::HashMap;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+use alloc::rc::Rc;
 
 use crate::error::{ProgramError, QError, Result};
 use crate::math::Vec3;
@@ -358,7 +360,7 @@ pub struct Vm {
     edict_fields: Vec<u32>,
     /// Free flag per edict (parallel to the edict array).
     edict_free: Vec<bool>,
-    /// The string heap (`pr_strings`), initialised from `progs.strings`.
+    /// Only runtime strings. Offsets start after the immutable program bytes.
     strings: Vec<u8>,
     /// Every text [`Vm::intern`] has appended to `strings`, and where.
     interned: HashMap<Box<str>, i32>,
@@ -441,12 +443,11 @@ pub struct Vm {
 }
 
 impl Vm {
-    /// Build a VM from an already-parsed program. Copies the initial globals
-    /// and string heap, allocates edict 0 (the world) and installs the default
+    /// Build a VM from an already-parsed program. Copies the initial globals,
+    /// allocates edict 0 (the world) and installs the default
     /// builtin table.
     pub fn new(progs: Progs) -> Vm {
         let globals = progs.globals.clone();
-        let strings = progs.strings.clone();
 
         let fo = FieldOfs::resolve(&progs);
         let go = GlobalOfs::resolve(&progs);
@@ -457,7 +458,7 @@ impl Vm {
             globals,
             edict_fields: Vec::new(),
             edict_free: Vec::new(),
-            strings,
+            strings: Vec::new(),
             interned: HashMap::new(),
             builtins: crate::builtins::default_builtins(),
             output: String::new(),
@@ -605,7 +606,7 @@ impl Vm {
 
     /// Take the output log, leaving it empty.
     pub fn take_output(&mut self) -> String {
-        std::mem::take(&mut self.output)
+        core::mem::take(&mut self.output)
     }
 
     /// The random streams this VM draws from ([`QRand`]).
@@ -700,7 +701,7 @@ impl Vm {
     }
     /// Borrow string field `f` of edict `e` (`""` for a null or bad string).
     pub fn ent_str(&self, e: i32, f: Fld) -> &str {
-        string_in(&self.strings, self.ent_int(e, f))
+        self.string(self.ent_int(e, f))
     }
     /// Intern `value` and store its `string_t` in string field `f` of edict
     /// `e` (dropped for a missing field).
@@ -911,7 +912,7 @@ impl Vm {
         if let Some(&ofs) = self.interned.get(s) {
             return ofs;
         }
-        let ofs = self.strings.len() as i32;
+        let ofs = (self.progs.strings.len() + self.strings.len()) as i32;
         self.strings.extend_from_slice(s.as_bytes());
         self.strings.push(0);
         self.interned.insert(s.into(), ofs);
@@ -927,7 +928,10 @@ impl Vm {
     /// Borrow the string a `string_t` names (`pr_strings + s`, up to its
     /// NUL; `""` out of range).
     pub fn string(&self, s: i32) -> &str {
-        string_in(&self.strings, s)
+        match (s as usize).checked_sub(self.progs.strings.len()) {
+            Some(offset) if s >= 0 => string_in(&self.strings, offset as i32),
+            _ => string_in(&self.progs.strings, s),
+        }
     }
 
     // ----------------------------------------------------------------- edicts
@@ -1532,7 +1536,7 @@ impl Vm {
                     // Borrow the string (string_in returns "" for 0/out-of-range)
                     // instead of allocating an owned String just to test emptiness.
                     let s_t = self.cell_i(a)?;
-                    let empty = string_in(&self.strings, s_t).is_empty();
+                    let empty = self.string(s_t).is_empty();
                     self.set_cell_f(c, empty as i32 as f32)?;
                 }
                 Op::NotFnc => {
@@ -1558,7 +1562,7 @@ impl Vm {
                 Op::EqS => {
                     // Compare borrowed &str (no owned-String allocation per op).
                     let (ai, bi) = (self.cell_i(a)?, self.cell_i(b)?);
-                    let eq = string_in(&self.strings, ai) == string_in(&self.strings, bi);
+                    let eq = self.string(ai) == self.string(bi);
                     self.set_cell_f(c, eq as i32 as f32)?;
                 }
                 Op::EqE => {
@@ -1582,7 +1586,7 @@ impl Vm {
                 }
                 Op::NeS => {
                     let (ai, bi) = (self.cell_i(a)?, self.cell_i(b)?);
-                    let ne = string_in(&self.strings, ai) != string_in(&self.strings, bi);
+                    let ne = self.string(ai) != self.string(bi);
                     self.set_cell_f(c, ne as i32 as f32)?;
                 }
                 Op::NeE => {
@@ -2411,8 +2415,11 @@ mod tests {
         let _ = add_function(&mut b, "main", vec![Statement { op: Op::Done, a: 0, b: 0, c: 0 }]);
         let img = b.build();
         let mut vm = Vm::load(&img).expect("load");
+        assert_eq!(vm.strings.capacity(), 0);
         let s = vm.intern("hello");
+        assert_eq!(s as usize, vm.progs.strings.len());
         assert_eq!(vm.get_string(s), "hello");
+        assert_eq!(vm.string(s + 2), "llo");
         // The same text again is the same string_t; the heap does not grow.
         let len = vm.strings.len();
         assert_eq!(vm.intern("hello"), s);

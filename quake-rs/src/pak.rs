@@ -39,13 +39,20 @@
 //! reads files by name, takes the whole search path wherever it took the
 //! shareware pak. [`crate::common`] builds id's path (`COM_AddGameDirectory`).
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
+use alloc::sync::Arc;
+#[cfg(feature = "std")]
 use std::fs::File;
+#[cfg(feature = "std")]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(feature = "std")]
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use crate::error::{QError, Result};
 use crate::read::Reader;
+pub use quake_storage::{ReadAt, ReadError};
 
 /// Size of the on-disk `dpackheader_t`: `id[4] + dirofs + dirlen`.
 pub const HEADER_SIZE: usize = 12;
@@ -80,15 +87,21 @@ pub struct PakEntry {
 #[derive(Debug, Clone)]
 enum Source {
     /// Read on demand from a file on disk.
+    #[cfg(feature = "std")]
     File(PathBuf),
     /// Whole archive held in memory (tests and small paks).
-    Memory(Vec<u8>),
+    Memory(Arc<Vec<u8>>),
+    Stream(Arc<dyn ReadAt>),
     /// Not an archive: the game directory's loose files, a search path's
     /// directory element (`searchpath_t` with no `pack`). `subdirs` is
     /// `static_registered`: `COM_FindFile` never reads a shareware game's
     /// loose file whose name has a directory in it ("if not a registered
     /// version, don't ever go beyond base").
-    Dir { path: PathBuf, subdirs: bool },
+    #[cfg(feature = "std")]
+    Dir {
+        path: PathBuf,
+        subdirs: bool,
+    },
 }
 
 /// An opened PAK archive (the in-memory `pack_t`), or a directory of loose
@@ -110,13 +123,7 @@ pub struct Pak {
 }
 
 impl Pak {
-    /// Decode the header + directory of an in-memory PAK image, returning the
-    /// entries together with the CRC-16/CCITT of the directory region — the
-    /// integrity value `COM_LoadPackFile` checks against `PAK0_CRC`.
-    ///
-    /// Verifies the `"PACK"` magic, reads `dirofs`/`dirlen`, then decodes
-    /// `dirlen / 64` directory entries. Mirrors `COM_LoadPackFile`.
-    fn decode_directory(file_bytes: &[u8]) -> Result<(Vec<PakEntry>, u16)> {
+    fn directory_range(file_bytes: &[u8]) -> Result<(usize, usize)> {
         // --- dpackheader_t ---
         let mut r = Reader::new(file_bytes);
         let id: [u8; 4] = r.bytes::<4>()?;
@@ -141,25 +148,45 @@ impl Pak {
             return Err(QError::invalid(format!("pak has {numfiles} files (max {MAX_FILES_IN_PACK})")));
         }
 
-        // The C engine seeks to dirofs and reads exactly dirlen bytes; the
-        // directory we decode is `numfiles` whole entries starting there.
-        // Bound the directory region explicitly so a bad offset/length is an
-        // error rather than a slice past the end.
-        let dir = r.slice_at(dirofs, numfiles * DIRENTRY_SIZE)?;
+        Ok((dirofs, numfiles * DIRENTRY_SIZE))
+    }
 
-        let mut entries = Vec::with_capacity(numfiles);
+    fn decode_entries(dir: &[u8], entries: &mut Vec<PakEntry>) -> Result<()> {
         let mut dr = Reader::new(dir);
-        for _ in 0..numfiles {
-            // dpackfile_t: name[56] (NUL-padded), filepos, filelen
-            let name = dr.name(NAME_SIZE)?;
-            let filepos = dr.i32()?;
-            let filelen = dr.i32()?;
-            entries.push(PakEntry { name, filepos, filelen });
+        for _ in 0..dir.len() / DIRENTRY_SIZE {
+            entries.push(PakEntry { name: dr.name(NAME_SIZE)?, filepos: dr.i32()?, filelen: dr.i32()? });
         }
+        Ok(())
+    }
 
-        // CRC the directory region exactly as COM_LoadPackFile does.
-        let dir_crc = crate::crc::crc_block(dir);
-        Ok((entries, dir_crc))
+    fn decode_directory(file_bytes: &[u8]) -> Result<(Vec<PakEntry>, u16)> {
+        let (pos, len) = Self::directory_range(file_bytes)?;
+        let dir = Reader::new(file_bytes).slice_at(pos, len)?;
+        let mut entries = Vec::with_capacity(len / DIRENTRY_SIZE);
+        Self::decode_entries(dir, &mut entries)?;
+        Ok((entries, crate::crc::crc_block(dir)))
+    }
+
+    /// Open a seekable pack with a fixed 512-byte directory window. Only the
+    /// index stays resident. The archive and its payloads remain on the device.
+    pub fn from_reader(name: String, source: Arc<dyn ReadAt>) -> Result<Self> {
+        let mut buffer = [0u8; 512];
+        let fail = |e| QError::invalid(format!("pack directory read: {e:?}"));
+        source.read_at(0, &mut buffer[..HEADER_SIZE]).map_err(fail)?;
+        let (offset, len) = Self::directory_range(&buffer[..HEADER_SIZE])?;
+        source.check_range(offset as u64, len).map_err(fail)?;
+        let mut entries = Vec::with_capacity(len / DIRENTRY_SIZE);
+        let mut crc = crate::crc::Crc::new();
+        for start in (0..len).step_by(buffer.len()) {
+            let count = (len - start).min(buffer.len());
+            let chunk = &mut buffer[..count];
+            source.read_at((offset + start) as u64, chunk).map_err(fail)?;
+            for &byte in chunk.iter() {
+                crc.process_byte(byte);
+            }
+            Self::decode_entries(chunk, &mut entries)?;
+        }
+        Ok(Self { source: Source::Stream(source), entries, name, dir_crc: crc.value(), next: None })
     }
 
     /// Parse just the directory entries of an in-memory PAK image (the public,
@@ -174,7 +201,7 @@ impl Pak {
     /// slice it directly.
     pub fn from_bytes(name: String, bytes: Vec<u8>) -> Result<Pak> {
         let (entries, dir_crc) = Self::decode_directory(&bytes)?;
-        Ok(Pak { source: Source::Memory(bytes), entries, name, dir_crc, next: None })
+        Ok(Pak { source: Source::Memory(Arc::new(bytes)), entries, name, dir_crc, next: None })
     }
 
     /// Open a PAK file on disk: read the header, seek to the directory, and
@@ -182,6 +209,7 @@ impl Pak {
     ///
     /// Equivalent to `COM_LoadPackFile`, but a missing file or bad magic is a
     /// returned error rather than a silent `NULL` / `Sys_Error`.
+    #[cfg(feature = "std")]
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Pak> {
         let path = path.as_ref();
         let name = path.to_string_lossy().into_owned();
@@ -191,42 +219,12 @@ impl Pak {
         // --- read & verify dpackheader_t ---
         let mut header = [0u8; HEADER_SIZE];
         file.read_exact(&mut header)?;
-        let mut hr = Reader::new(&header);
-        let id: [u8; 4] = hr.bytes::<4>()?;
-        if &id != b"PACK" {
-            return Err(QError::BadMagic { context: "pak header", found: id, expected: "PACK" });
-        }
-        let dirofs = hr.i32()?;
-        let dirlen = hr.i32()?;
-
-        if dirofs < 0 {
-            return Err(QError::invalid(format!("pak dirofs is negative: {dirofs}")));
-        }
-        if dirlen < 0 {
-            return Err(QError::invalid(format!("pak dirlen is negative: {dirlen}")));
-        }
-        let dirofs_u = dirofs as u64;
-        let dirlen_usize = dirlen as usize;
-
-        let numfiles = dirlen_usize / DIRENTRY_SIZE;
-        if numfiles > MAX_FILES_IN_PACK {
-            return Err(QError::invalid(format!("pak has {numfiles} files (max {MAX_FILES_IN_PACK})")));
-        }
-
-        // --- seek to dirofs and read the directory ---
-        file.seek(SeekFrom::Start(dirofs_u))?;
-        let mut dir = vec![0u8; numfiles * DIRENTRY_SIZE];
+        let (pos, len) = Self::directory_range(&header)?;
+        file.seek(SeekFrom::Start(pos as u64))?;
+        let mut dir = vec![0u8; len];
         file.read_exact(&mut dir)?;
-
-        let mut entries = Vec::with_capacity(numfiles);
-        let mut dr = Reader::new(&dir);
-        for _ in 0..numfiles {
-            let name_field = dr.name(NAME_SIZE)?;
-            let filepos = dr.i32()?;
-            let filelen = dr.i32()?;
-            entries.push(PakEntry { name: name_field, filepos, filelen });
-        }
-
+        let mut entries = Vec::with_capacity(len / DIRENTRY_SIZE);
+        Self::decode_entries(&dir, &mut entries)?;
         let dir_crc = crate::crc::crc_block(&dir);
         Ok(Pak { source: Source::File(path.to_path_buf()), entries, name, dir_crc, next: None })
     }
@@ -265,6 +263,7 @@ impl Pak {
     /// (`COM_AddGameDirectory` puts the game directory itself on the path,
     /// behind its paks). `registered` is `static_registered`: a shareware
     /// game reads no loose file below the directory itself.
+    #[cfg(feature = "std")]
     pub fn directory(dir: &Path, registered: bool) -> Pak {
         Pak {
             source: Source::Dir { path: dir.to_path_buf(), subdirs: registered },
@@ -277,7 +276,14 @@ impl Pak {
 
     /// Whether this element is a directory of loose files, not an archive.
     pub fn is_directory(&self) -> bool {
-        matches!(self.source, Source::Dir { .. })
+        #[cfg(feature = "std")]
+        {
+            matches!(self.source, Source::Dir { .. })
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            false
+        }
     }
 
     /// This element in front of the search path `rest` — `COM_AddGameDirectory`
@@ -293,7 +299,7 @@ impl Pak {
     /// The search path from this element on, in search order (`path`,
     /// `COM_Path_f`).
     pub fn path(&self) -> impl Iterator<Item = &Pak> {
-        std::iter::successors(Some(self), |p| p.next.as_deref())
+        core::iter::successors(Some(self), |p| p.next.as_deref())
     }
 
     /// Read the contents of one directory entry of this archive.
@@ -313,6 +319,19 @@ impl Pak {
 
         let image: &[u8] = match &self.source {
             Source::Memory(bytes) => bytes,
+            Source::Stream(device) => {
+                device
+                    .check_range(filepos as u64, filelen)
+                    .map_err(|_| QError::invalid("pack entry outside storage"))?;
+                let mut out = Vec::new();
+                out.try_reserve_exact(filelen).map_err(|_| QError::invalid("pack entry too large"))?;
+                out.resize(filelen, 0);
+                device
+                    .read_at(filepos as u64, &mut out)
+                    .map_err(|e| QError::invalid(format!("pack entry read: {e:?}")))?;
+                return Ok(out);
+            }
+            #[cfg(feature = "std")]
             Source::File(path) => {
                 let mut file = File::open(path)?;
                 file.seek(SeekFrom::Start(e.filepos as u64))?;
@@ -320,6 +339,7 @@ impl Pak {
                 file.read_exact(&mut out)?;
                 return Ok(out);
             }
+            #[cfg(feature = "std")]
             Source::Dir { .. } => {
                 return Err(QError::invalid(format!("{} is a directory, not a pak", self.name)));
             }
@@ -349,6 +369,7 @@ impl Pak {
     /// skips names below the directory).
     fn read_own(&self, name: &str) -> Result<Option<Vec<u8>>> {
         match &self.source {
+            #[cfg(feature = "std")]
             Source::Dir { path, subdirs } => {
                 if !subdirs && name.contains(['/', '\\']) {
                     return Ok(None);
@@ -538,6 +559,22 @@ mod tests {
     /// last pack added answers first, then the ones before it, then the loose
     /// files.
     #[test]
+    fn streaming_pack_crosses_sectors_and_bounds_reads() {
+        let files = [("item", &b"data"[..]); 17];
+        let bytes = build_pack(&files);
+        let reference = Pak::from_bytes("test".into(), bytes.clone()).unwrap();
+        let data: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let device = Pak::from_reader("flash".into(), Arc::new(data)).unwrap();
+        assert_eq!(device.dir_crc(), reference.dir_crc());
+        assert_eq!(device.entries().len(), files.len());
+        assert_eq!(device.read_file("item").unwrap().unwrap(), b"data");
+        assert!(Pak::from_reader("short".into(), Arc::new(&data[..data.len() - 1])).is_err());
+        let forged = PakEntry { name: "x".into(), filepos: 1, filelen: i32::MAX };
+        assert!(device.read_entry(&forged).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
     fn a_path_reads_each_name_from_its_first_element() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-pak-path");
         let _ = std::fs::remove_dir_all(&dir);

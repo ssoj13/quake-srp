@@ -19,6 +19,8 @@ use super::{
 };
 use crate::Result;
 use crate::math::{Vec3, add as v_add, angle_vectors};
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::stepping::{Stepping, advance_clock};
 use crate::world;
 

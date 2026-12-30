@@ -18,6 +18,9 @@
 //! `DModel::read` — which is applied at decode time so `setmodel`-style
 //! placement matches the C.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::error::{QError, Result};
 use crate::math::Vec3;
 use crate::read::Reader;
@@ -1227,7 +1230,7 @@ mod tests {
             // Level m's texels are all `10 * m + 1`.
             for (m, n) in sizes.iter().enumerate() {
                 let n = if levels_present || m == 0 { *n as usize } else { 0 };
-                lump.extend(std::iter::repeat_n(10 * m as u8 + 1, n));
+                lump.extend(core::iter::repeat_n(10 * m as u8 + 1, n));
             }
             lump
         };

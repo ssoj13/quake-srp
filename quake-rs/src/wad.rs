@@ -19,6 +19,9 @@
 //! decoded explicitly through a [`Reader`], so malformed or truncated archives
 //! return a [`QError`] instead of reading out of bounds.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::error::{QError, Result};
 use crate::read::Reader;
 

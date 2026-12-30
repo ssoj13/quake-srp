@@ -9,6 +9,9 @@
 //! Ported from Quake (GPLv2). Copyright (C) 1996-1997 Id Software, Inc.
 //! Source: `WinQuake/cl_main.c`, `cl_parse.c`, `cl_input.c`, `view.c`, `screen.c`.
 
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
+
 use crate::bsp::Bsp;
 use crate::cd_audio::CdCall;
 use crate::math::angle_wrap;
@@ -350,8 +353,8 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
     // / +strafe routing). Take them even when gated so a stale accumulation
     // can't fire after the menu closes (mouse_move is gated too, so these are
     // zero behind an overlay anyway).
-    let mouse_side = std::mem::take(&mut w.mouse_side);
-    let mouse_fwd = std::mem::take(&mut w.mouse_fwd);
+    let mouse_side = core::mem::take(&mut w.mouse_side);
+    let mouse_fwd = core::mem::take(&mut w.mouse_fwd);
     let cmd = UserCmd {
         // CL_BaseMove composition: keyboard (km, real cl_* cvar speeds) +
         // mouse strafe units + the legacy analog path. The server's
@@ -625,15 +628,22 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
             w.frame_lerps.muzzle_flash(if e.key == w.player { lerpmodels::VIEWMODEL } else { e.key });
         }
     }
-    // 3. Make sure every live entity's model is cached (runtime-spawned
-    //    entities — gibs, projectiles — can appear after boot), and every
-    //    static's.
-    // (The name is borrowed from the string heap; only a miss allocates.)
+    // 3. Keep the desktop precache policy. On a small heap only parse live
+    // models the server sent this frame. Static brush/sprite bounds need
+    // their headers early, but an alias has a fixed box and can wait for PVS.
     let n = w.server.vm.num_edicts();
     let f_model = w.server.vm.fo().model;
     let vm = &w.server.vm;
-    let live = (0..n as i32).filter(|&e| !vm.is_free_edict(e)).map(|e| vm.ent_str(e, f_model));
-    for m in live.chain(w.server.statics().iter().map(|st| st.model.as_str())) {
+    let weapon_name = vm.ent_str(w.player, vm.fo().weaponmodel).to_string();
+    let live = (0..n as i32).filter(|&e| !vm.is_free_edict(e));
+    #[cfg(not(feature = "std"))]
+    let live = live
+        .filter(|&e| (e != w.player || w.draw_player) && is_relinked(e) && vm.ent_float(e, vm.fo().modelindex) != 0.0);
+    let live = live.map(|e| vm.ent_str(e, f_model));
+    let statics = w.server.statics().iter().map(|st| st.model.as_str());
+    #[cfg(not(feature = "std"))]
+    let statics = statics.filter(|m| !m.ends_with(".mdl"));
+    for m in live.chain(statics) {
         if m.ends_with(".mdl") && !w.model_cache.contains_key(m) {
             let parsed = w.pak.read_file(m).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
             w.model_cache.insert(m.to_string(), parsed);
@@ -652,7 +662,6 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
 
     // The player's first-person weapon viewmodel ("progs/v_shot.mdl" etc.) lives
     // on the `weaponmodel` field (separate from `model`); cache it like any MDL.
-    let weapon_name = w.server.vm.ent_str(w.player, w.server.vm.fo().weaponmodel).to_string();
     if weapon_name.ends_with(".mdl") && !w.model_cache.contains_key(&weapon_name) {
         let parsed = w.pak.read_file(&weapon_name).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
         w.model_cache.insert(weapon_name.clone(), parsed);
@@ -993,7 +1002,14 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
                 continue;
             }
             match st.draw {
-                StaticDraw::Alias(d) => descs.push(d),
+                StaticDraw::Alias(d) => {
+                    #[cfg(not(feature = "std"))]
+                    if !w.model_cache.contains_key(&d.0) {
+                        let model = w.pak.read_file(&d.0).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
+                        w.model_cache.insert(d.0.clone(), model);
+                    }
+                    descs.push(d);
+                }
                 StaticDraw::Brush(b) => bmodels.push(b),
                 StaticDraw::External(name, origin) => ext_descs.push((name, origin)),
                 StaticDraw::Sprite(name, origin, angles, frame) => {
@@ -1001,6 +1017,23 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
                 }
             }
         }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        // Evict before allocating raster scratch. A beam can survive several
+        // frames without another parse event, so retain its model until expiry.
+        let beams = w.beams.any_live(now);
+        w.model_cache.retain(|name, _| {
+            name == &weapon_name
+                || descs.iter().any(|d| &d.0 == name)
+                || (beams
+                    && [BeamModel::Bolt, BeamModel::Bolt2, BeamModel::Bolt3, BeamModel::Beam]
+                        .iter()
+                        .any(|b| b.model_name() == name))
+        });
+        let static_model = |name: &str| w.server.statics().iter().any(|st| st.model == name);
+        w.bmodel_cache.retain(|name, _| ext_descs.iter().any(|d| &d.0 == name) || static_model(name));
+        w.sprite_cache.retain(|name, _| sprite_descs.iter().any(|d| &d.0 == name) || static_model(name));
     }
     let mut instances: Vec<ModelInstance> = descs
         .iter()
@@ -1059,7 +1092,7 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
     // Sprite-model entities: resolve each (name, origin, angles, frame) against
     // the sprite cache, dropping any whose .spr was missing/unparseable, each
     // after the resolved models that came before it on the list.
-    let resolved_before: Vec<usize> = std::iter::once(0)
+    let resolved_before: Vec<usize> = core::iter::once(0)
         .chain(descs.iter().scan(0, |n, (name, ..)| {
             *n += usize::from(matches!(w.model_cache.get(name), Some(Some(_))));
             Some(*n)
@@ -1434,10 +1467,44 @@ mod tests {
         assert_eq!(server_items(&pack, 0), 4097 | (1 << 29) | (1 << 30), "Rogue's shield and belt");
     }
 
+    #[cfg(not(feature = "std"))]
+    #[test]
+    #[ignore = "set QUAKE_LOCAL_PAK to an E1M1 pack"]
+    fn embedded_cache_tracks_the_camera() {
+        use crate::client::{Vid, host_cmd};
+        use crate::render;
+        use alloc::vec::Vec;
+        let path = std::env::var_os("QUAKE_LOCAL_PAK").expect("QUAKE_LOCAL_PAK");
+        let pak = crate::pak::Pak::from_bytes("test".into(), std::fs::read(path).unwrap()).unwrap();
+        let rand = alloc::rc::Rc::new(crate::qrand::QRand::new());
+        let mut walk = host_cmd::build_walk_map(pak, "maps/e1m1.bsp", &rand, &mut Vec::new(), 600).unwrap();
+        let vid = Vid {
+            width: 320,
+            height: 200,
+            display_aspect: 4.0 / 3.0,
+            persp_span: render::PerspSpan::Spans16,
+            video: render::VideoCvars::CLASSIC,
+            mip: render::MipCvars::DEFAULT,
+        };
+        let first = super::walk_frame(&mut walk, 0.0, true, &vid);
+        assert!(!walk.model_cache.contains_key("progs/player.mdl"));
+        assert!(walk.model_cache.values().any(Option::is_some));
+        let aliases = walk.model_cache.len();
+        walk.draw_player = true;
+        let _ = super::walk_frame(&mut walk, 0.0, true, &vid);
+        assert!(walk.model_cache.get("progs/player.mdl").is_some_and(Option::is_some));
+        walk.draw_player = false;
+        let again = super::walk_frame(&mut walk, 0.0, true, &vid);
+        assert_eq!(walk.model_cache.len(), aliases);
+        assert!(!walk.model_cache.contains_key("progs/player.mdl"));
+        assert_eq!(first.image, again.image);
+    }
+
     /// The host's own camera (`Walk::camera`, `quaketool film`'s): placed
     /// where the player's view is drawn from, looking where it looks, it
     /// draws the player's own frame; placed elsewhere, another; and `draw_viewmodel`
     /// (`r_drawviewmodel`) takes the gun away. (When id's pak is here.)
+    #[cfg(feature = "std")]
     #[test]
     fn a_hosts_camera_at_the_players_eye_draws_the_players_frame() {
         use crate::client::{Vid, host_cmd};
@@ -1456,7 +1523,7 @@ mod tests {
             mip: render::MipCvars::DEFAULT,
         };
         let walk = || {
-            let rand = std::rc::Rc::new(crate::qrand::QRand::new());
+            let rand = alloc::rc::Rc::new(crate::qrand::QRand::new());
             let mut w =
                 host_cmd::build_walk_map(pak.clone(), "maps/e1m1.bsp", &rand, &mut Vec::new(), 600).expect("e1m1");
             for _ in 0..36 {
@@ -1506,6 +1573,7 @@ mod tests {
     /// PVS there is empty, so the health boxes on the moat's ledge appeared
     /// only as the eye came within 8 units of the open air. (When id's pak is
     /// here.)
+    #[cfg(feature = "std")]
     #[test]
     fn a_hosts_camera_inside_a_wall_is_sent_what_it_draws() {
         use crate::client::{Vid, host_cmd};
@@ -1523,7 +1591,7 @@ mod tests {
             video: render::VideoCvars::CLASSIC,
             mip: render::MipCvars::DEFAULT,
         };
-        let rand = std::rc::Rc::new(crate::qrand::QRand::new());
+        let rand = alloc::rc::Rc::new(crate::qrand::QRand::new());
         let mut w = host_cmd::build_walk_map(pak, "maps/e1m5.bsp", &rand, &mut Vec::new(), 600).expect("e1m5");
         for _ in 0..36 {
             render::recycle_image(super::walk_frame_undrawn(&mut w, 1.0 / 72.0, false, &vid).image);

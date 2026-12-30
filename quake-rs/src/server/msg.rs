@@ -23,6 +23,8 @@
 use super::Server;
 use crate::Result;
 use crate::math::c_ftoi;
+#[cfg(not(feature = "std"))]
+use crate::prelude::*;
 use crate::vm::Vm;
 
 // ---------------------------------------------------------------------------
@@ -90,7 +92,7 @@ impl Server {
 
     /// Take one of the outbox's queues, leaving it empty.
     pub(super) fn take_outbox<T: Default>(&mut self, queue: impl FnOnce(&mut Outbox) -> &mut T) -> T {
-        self.outbox().map(|o| std::mem::take(queue(o))).unwrap_or_default()
+        self.outbox().map(|o| core::mem::take(queue(o))).unwrap_or_default()
     }
 }
 
@@ -794,7 +796,7 @@ impl Outbox {
     /// buffer `dest` names (a no-op for an unmodelled destination).
     fn write(&mut self, dest: i32, w: MsgWrite) {
         let Some(buf) = write_dest(dest) else { return };
-        let st = std::mem::take(&mut self.parsers[buf as usize]);
+        let st = core::mem::take(&mut self.parsers[buf as usize]);
         self.parsers[buf as usize] = match st {
             MsgParse::Command => match w {
                 MsgWrite::Byte(v) => self.parse_command(v),

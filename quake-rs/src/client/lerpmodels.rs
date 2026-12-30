@@ -76,7 +76,7 @@
 //! of the world beyond the entity it is given, so it keeps its own copy of
 //! that same test rather than trust the position glide to share one.
 
-use std::collections::{HashMap, HashSet};
+use crate::collections::{HashMap, HashSet};
 
 use crate::math::Vec3;
 
