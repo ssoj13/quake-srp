@@ -15,7 +15,7 @@ use crate::prelude::*;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 #[cfg(feature = "std")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "std")]
@@ -212,6 +212,9 @@ struct SurfCacheEntry {
     /// Baked with dynamic light folded in (`cache->dlight`): never reused, so the
     /// first frame the light is gone rebuilds the block without it.
     dlight: bool,
+    // A hit can rebuild the gradients without touching the face's lightmap.
+    #[cfg(not(feature = "std"))]
+    texmins: [f32; 2],
     // CLOCK reference bit. Shares the padding after dlight.
     #[cfg(not(feature = "std"))]
     reused: bool,
@@ -400,12 +403,18 @@ impl MipView {
 /// texture scaled up in the editor (short axes, big texels) keeps a finer mip
 /// level further away.
 pub(super) fn mipadjust(ti: &crate::bsp::TexInfo) -> f32 {
-    let len = |k: usize| {
+    let length_sq = |k: usize| {
         let v = &ti.vecs[k];
-        (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+        v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
     };
-    let l = ((len(0) + len(1)) / 2.0) as f64;
-    if l < 0.32 {
+    let (s, t) = (length_sq(0), length_sq(1));
+    if s >= 1.0 && t >= 1.0 {
+        return 1.0;
+    }
+    let l = (s.sqrt() + t.sqrt()) * 0.5;
+    // Preserve the C double cutoffs without promoting each f32 length.
+    // 0.32f32 rounds down, while 0.49f32 and 0.99f32 round up.
+    if l <= 0.32 {
         4.0
     } else if l < 0.49 {
         3.0
@@ -458,6 +467,9 @@ pub(super) struct BakeJob<'a> {
     bw: usize,
     bh: usize,
     colormap: &'a [u8],
+    /// An idle block of exactly the same size, for a lighting/animation change.
+    #[cfg(not(feature = "std"))]
+    recycle: Cell<Option<Arc<Vec<u8>>>>,
 }
 
 impl BakeJob<'_> {
@@ -471,7 +483,14 @@ impl BakeJob<'_> {
         let lm = &self.lightmap;
         let mut light = Vec::new();
         lm.blocklights_into(&mut light);
-        let mut block = vec![0u8; self.texels()];
+        #[cfg(feature = "std")]
+        let mut pixels = vec![0u8; self.texels()];
+        #[cfg(not(feature = "std"))]
+        let mut recycled = self.recycle.take().unwrap_or_else(|| Arc::new(vec![0u8; self.texels()]));
+        #[cfg(not(feature = "std"))]
+        let block = Arc::make_mut(&mut recycled);
+        #[cfg(feature = "std")]
+        let block = &mut pixels;
         draw_surface_block(
             self.tex,
             self.smax,
@@ -481,11 +500,18 @@ impl BakeJob<'_> {
             &light,
             lm.lmw,
             self.colormap,
-            &mut block,
+            block,
             self.bw,
             self.bh,
         );
-        Arc::new(block)
+        #[cfg(not(feature = "std"))]
+        {
+            recycled
+        }
+        #[cfg(feature = "std")]
+        {
+            Arc::new(pixels)
+        }
     }
 }
 
@@ -634,6 +660,31 @@ impl SurfaceCaches {
         self.blocks.iter().flatten().flatten().fold((0, 0), |(bytes, n), e| (bytes + e.block.len(), n + 1))
     }
 
+    /// A world face has immutable geometry for the whole map. A lit block at
+    /// the requested mip already knows its extents and origin, so a hit needs
+    /// neither the polygon's projection nor a copy of its styled luxels.
+    #[cfg(not(feature = "std"))]
+    pub(super) fn cached_world(
+        &mut self,
+        slot: usize,
+        face: &crate::bsp::DFace,
+        texture: usize,
+        mip: u32,
+        light_styles: &[f32; LIGHTSTYLES],
+        torches: FaceTorches,
+    ) -> Option<SurfBlock> {
+        let entry = self.blocks.get_mut(slot)?.get_mut(mip as usize)?.as_mut()?;
+        if entry.dlight || entry.pending.is_some() || entry.texture != texture {
+            return None;
+        }
+        let (scales, n) = style_scales(face, light_styles);
+        if entry.n_styles != n || entry.style_scales[..n] != scales[..n] || !torches.key_is(&entry.torches) {
+            return None;
+        }
+        entry.reused = true;
+        Some(SurfBlock { block: entry.block.clone(), bw: entry.bw, bh: entry.bh, texmins: entry.texmins, mip })
+    }
+
     /// Find a face's lit+colormapped surface block at mip level `req.mip` —
     /// `D_CacheSurface` — or make the job that bakes it: [`Surface::Block`],
     /// with the job's index in `jobs` when it is to be baked. The frame's
@@ -720,8 +771,8 @@ impl SurfaceCaches {
                 return Surface::Block(made(e.block.clone()), None);
             }
             // Animation and lighting changes usually replace a block with
-            // another of exactly the same size. The old allocation is dropped
-            // before baking. Only a pending job or another view can keep it live.
+            // another of exactly the same size. A block pinned by a pending
+            // job or another view cannot be recycled.
             #[cfg(not(feature = "std"))]
             if e.pending.is_none() && e.block.len() == total && Arc::strong_count(&e.block) == 1 {
                 charge = 0;
@@ -734,7 +785,19 @@ impl SurfaceCaches {
         }
 
         let job = jobs.len();
-        jobs.push(BakeJob { lightmap: lm, tex, smax, tmax, texmins: texmins_i, mip, bw, bh, colormap: req.colormap });
+        jobs.push(BakeJob {
+            lightmap: lm,
+            tex,
+            smax,
+            tmax,
+            texmins: texmins_i,
+            mip,
+            bw,
+            bh,
+            colormap: req.colormap,
+            #[cfg(not(feature = "std"))]
+            recycle: Cell::new(None),
+        });
         prof.add(|s| {
             s.surf_texels_baked += total as u64;
             if req.slot.is_some() {
@@ -752,6 +815,8 @@ impl SurfaceCaches {
                 texture: req.texture,
                 dlight: req.dlit,
                 #[cfg(not(feature = "std"))]
+                texmins,
+                #[cfg(not(feature = "std"))]
                 reused: false,
                 block: unbaked.clone(),
                 bw,
@@ -761,7 +826,10 @@ impl SurfaceCaches {
             #[cfg(not(feature = "std"))]
             let entry = if let Some(mut old) = spot.take() {
                 self.budget.resident -= old.block.len();
-                *old = entry;
+                let previous = core::mem::replace(&mut *old, entry);
+                if charge == 0 {
+                    jobs[job].recycle.set(Some(previous.block));
+                }
                 old
             } else {
                 Box::new(entry)
@@ -1615,6 +1683,8 @@ mod tests {
                     bw: 16 * k,
                     bh: 16 * (9 - k),
                     colormap: &cm,
+                    #[cfg(not(feature = "std"))]
+                    recycle: Cell::new(None),
                 })
                 .collect()
         };
@@ -1863,6 +1933,9 @@ mod tests {
         assert_eq!(mipadjust(&ti(0.5)), 2.0);
         assert_eq!(mipadjust(&ti(0.4)), 3.0);
         assert_eq!(mipadjust(&ti(0.25)), 4.0);
+        assert_eq!(mipadjust(&ti(0.32)), 4.0);
+        assert_eq!(mipadjust(&ti(0.49)), 2.0);
+        assert_eq!(mipadjust(&ti(0.99)), 1.0);
     }
 
     /// `D_DrawSurfaces`' level for a surface's `nearzi`: `nearzi *
@@ -1936,7 +2009,10 @@ mod tests {
         // The next sweep must still start at slot zero.
         let mut relit = request(Some(2));
         relit.dlit = true;
-        assert!(cache.surface_now(relit, &mut prof).is_some());
+        let ptr = cache.blocks[2][0].as_ref().unwrap().block.as_ptr();
+        let updated = cache.surface_now(relit, &mut prof).unwrap();
+        assert_eq!(updated.block.as_ptr(), ptr, "idle allocation was reused");
+        drop(updated);
         assert_eq!(cache.usage(), (3 * 512 * 512, 3));
         assert_eq!(cache.budget.charged, WORLD_TEXELS);
         assert_eq!(cache.budget.cursor, 0);

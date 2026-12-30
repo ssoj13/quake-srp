@@ -8,7 +8,7 @@
 use crate::prelude::*;
 
 use crate::draw::{
-    HUD_TRANSPARENT, HUD_VIRT_W, blit_qpic_at, blit_scaled, conchars_pic, draw_tile_clear, scaled_2d, screen_2d,
+    HUD_TRANSPARENT, HUD_VIRT_W, blit_qpic_at, blit_scaled, conchars_data, draw_tile_clear, scaled_2d, screen_2d,
 };
 use crate::render::Image;
 use crate::screen::{SbarLayout, draw_center_string_revealed};
@@ -35,7 +35,7 @@ use crate::server::GameMode;
 // calls `Sbar_Draw` after `V_RenderView`: the renderer (`render::Renderer`)
 // draws no HUD.
 //
-// Faithfulness/safety: every WAD pic is fetched with `wad.qpic(name).ok()`, so a
+// Faithfulness/safety: every WAD pic is fetched with `wad.qpic_ref(name).ok()`, so a
 // missing or malformed pic simply doesn't draw (never panics, never errors out
 // the frame). Pixel writes go through bounds-checked `Image::put`-style logic,
 // and HUD-pic texels equal to palette index 255 are skipped (Quake's transparent
@@ -149,7 +149,7 @@ pub struct Hud<'a> {
 /// texel nearest-neighbour; texels equal to [`HUD_TRANSPARENT`] (255) are left
 /// transparent, leaving the underlying 3-D pixel untouched. Every write is
 /// clipped to the framebuffer, so a pic that overhangs an edge never panics.
-fn blit_qpic(image: &mut Image, pic: &crate::wad::Qpic, vx: f32, vy: f32, xf: BarXf) {
+fn blit_qpic(image: &mut Image, pic: &crate::wad::QpicRef<'_>, vx: f32, vy: f32, xf: BarXf) {
     if pic.width <= 0 || pic.height <= 0 || xf.scale <= 0.0 {
         return;
     }
@@ -166,7 +166,7 @@ fn blit_qpic(image: &mut Image, pic: &crate::wad::Qpic, vx: f32, vy: f32, xf: Ba
     let dst_h = (ph as f32 * xf.scale).round().max(1.0) as i64;
     let inv_scale = 1.0 / xf.scale;
     // Transparent texels leave the 3-D pixel as-is.
-    blit_scaled(image, &pic.data, pw, (0, 0, pw, ph), (dst_x0, dst_y0, dst_w, dst_h), inv_scale, HUD_TRANSPARENT);
+    blit_scaled(image, pic.data, pw, (0, 0, pw, ph), (dst_x0, dst_y0, dst_w, dst_h), inv_scale, HUD_TRANSPARENT);
 }
 
 /// Draw a right-justified non-negative integer using the big `num_*` digit pics
@@ -180,30 +180,14 @@ fn blit_qpic(image: &mut Image, pic: &crate::wad::Qpic, vx: f32, vy: f32, xf: Ba
 /// stats); any digit whose pic is missing is simply skipped (no panic).
 #[allow(clippy::too_many_arguments)]
 fn draw_num(image: &mut Image, value: i32, vx: f32, vy: f32, xf: BarXf, wad: &crate::wad::Wad2, alt: bool) {
-    // Render the magnitude; the HUD shows 0 for any negative stat.
-    let v = if value < 0 { 0 } else { value };
-    // Decompose into decimal digits, most-significant first.
-    let mut digits: Vec<u32> = Vec::new();
-    let mut n = v as u32;
-    if n == 0 {
-        digits.push(0);
-    } else {
-        while n > 0 {
-            digits.push(n % 10);
-            n /= 10;
-        }
-        digits.reverse();
-    }
-
-    // Walk from the rightmost digit leftward, advancing the pen left by each
-    // pic's VIRTUAL width — this right-justifies the number at virtual `vx`.
-    // `pen` stays in 320-virtual units the whole time; blit_qpic applies `scale`.
-    // (The earlier code mixed virtual `vx` with a pixel `w*scale` step, which
-    // mis-placed every digit at scale != 1 — i.e. at the real 640-wide frame.)
+    // Draw least-significant digit first so the pen advances to the left
+    // by each picture's actual virtual width, without a temporary digit list.
+    let mut n = value.max(0) as u32;
     let mut pen = vx;
-    for &d in digits.iter().rev() {
-        let name = if alt { ANUM_NAMES[d as usize] } else { NUM_NAMES[d as usize] };
-        if let Ok(pic) = wad.qpic(name) {
+    loop {
+        let d = (n % 10) as usize;
+        let name = if alt { ANUM_NAMES[d] } else { NUM_NAMES[d] };
+        if let Ok(pic) = wad.qpic_ref(name) {
             let w = pic.width.max(0) as f32;
             pen -= w;
             blit_qpic(image, &pic, pen, vy, xf);
@@ -211,6 +195,10 @@ fn draw_num(image: &mut Image, value: i32, vx: f32, vy: f32, xf: BarXf, wad: &cr
             // Missing digit pic: still advance by a default 24-virtual slot so
             // the remaining digits keep their right-justified positions.
             pen -= 24.0;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
         }
     }
 }
@@ -433,7 +421,7 @@ fn flashed_hip_name(flashon: i32, suffix: &str) -> String {
 }
 
 /// Try to fetch a HUD pic by name and blit it at virtual `(vx, vy)`; a missing or
-/// unparseable lump is silently skipped (`wad.qpic(name).ok()`), so the bar
+/// unparseable lump is silently skipped (`wad.qpic_ref(name).ok()`), so the bar
 /// degrades gracefully exactly as the task requires.
 // Mirrors Sbar_DrawPic (sbar.c); the C reads vid/draw globals passed explicitly here.
 #[allow(clippy::too_many_arguments)]
@@ -441,7 +429,7 @@ fn blit_named(image: &mut Image, wad: &crate::wad::Wad2, name: &str, vx: f32, vy
     if name.is_empty() {
         return;
     }
-    if let Ok(pic) = wad.qpic(name) {
+    if let Ok(pic) = wad.qpic_ref(name) {
         blit_qpic(image, &pic, vx, vy, xf);
     }
 }
@@ -451,8 +439,8 @@ fn blit_named(image: &mut Image, wad: &crate::wad::Wad2, name: &str, vx: f32, vy
 /// `Draw_Character` under `Sbar_DrawString` and `Sbar_DrawCharacter` (whose
 /// callers add its `+ 4`).
 ///
-/// `conchars` is the raw 128x128 atlas wrapped as a [`crate::wad::Qpic`]
-/// (`width = height = 128`), a 16x16 grid of 8x8 glyphs; byte `ch`'s glyph sits at
+/// `conchars` is the raw 128x128 atlas borrowed from the WAD,
+/// a 16x16 grid of 8x8 glyphs. Byte `ch`'s glyph sits at
 /// source `(8*(ch%16), 8*(ch/16))`. The ammo counts use the gold digit glyphs
 /// `18 + digit` (cells 18..27). Glyph texels equal to palette index 0 are the
 /// transparent background and are skipped; every write is clipped to the
@@ -460,8 +448,8 @@ fn blit_named(image: &mut Image, wad: &crate::wad::Wad2, name: &str, vx: f32, vy
 // Mirrors Sbar_DrawCharacter/Draw_Character (sbar.c/draw.c); the C reads vid/draw
 // globals passed explicitly here.
 #[allow(clippy::too_many_arguments)]
-fn draw_sbar_char(image: &mut Image, conchars: &crate::wad::Qpic, ch: u8, vx: f32, vy: f32, xf: BarXf) {
-    if conchars.width != 128 || conchars.height != 128 || conchars.data.len() < 128 * 128 {
+fn draw_sbar_char(image: &mut Image, conchars: &[u8], ch: u8, vx: f32, vy: f32, xf: BarXf) {
+    if conchars.len() < 128 * 128 {
         return;
     }
     let cell_x = (ch as usize % 16) * 8;
@@ -472,14 +460,14 @@ fn draw_sbar_char(image: &mut Image, conchars: &crate::wad::Qpic, ch: u8, vx: f3
     let dst_h = (8.0 * xf.scale).round().max(1.0) as i64;
     let inv_scale = 1.0 / xf.scale;
     // conchars uses palette index 0 as the transparent glyph background.
-    blit_scaled(image, &conchars.data, 128, (cell_x, cell_y, 8, 8), (dst_x0, dst_y0, dst_w, dst_h), inv_scale, 0);
+    blit_scaled(image, conchars, 128, (cell_x, cell_y, 8, 8), (dst_x0, dst_y0, dst_w, dst_h), inv_scale, 0);
 }
 
 /// `Sbar_DrawInventory` (sbar.c): the `ibar` strip in the 24 virtual rows above
 /// the status strip and, on it, the owned weapons, the four ammo counts, the
 /// keys/powerups and the sigils. Called by [`draw_hud_into`] only while
 /// `sb_lines > 24`. `xf` is the bar's transform.
-fn draw_sbar_inventory(image: &mut Image, hud: &Hud, conchars: Option<&crate::wad::Qpic>, xf: BarXf) {
+fn draw_sbar_inventory(image: &mut Image, hud: &Hud, conchars: Option<&[u8]>, xf: BarXf) {
     let wad = hud.wad;
     // The inventory strip's background: Rogue swaps to the "powered" art while
     // a tier-2 weapon is active (Sbar_DrawInventory's first lines); id1 and
@@ -677,7 +665,7 @@ pub fn status_bar_rect(vid_w: usize, vid_h: usize, sb_lines: i32) -> Option<crat
 ///     animated player face (centre, x=112), the health number, the ammo-type
 ///     icon (x=224) and the current-ammo number (right).
 ///
-/// Every pic is fetched via `wad.qpic(name).ok()` (and `conchars` via
+/// Every pic is fetched via `wad.qpic_ref(name).ok()` (and `conchars` via
 /// `lump_data`), so a `gfx.wad` missing any element degrades gracefully — that
 /// element just doesn't draw, never a panic and never an errored frame.
 pub fn draw_hud_into(image: &mut Image, hud: &Hud) {
@@ -691,7 +679,7 @@ pub fn draw_hud_into(image: &mut Image, hud: &Hud) {
         return;
     }
     let wad = hud.wad;
-    let conchars = conchars_pic(wad);
+    let conchars = conchars_data(wad);
 
     // Sbar_Draw: `if (sb_lines && vid.width > 320) Draw_TileClear (0,
     // vid.height - sb_lines, vid.width, sb_lines);` — the backtile either side
@@ -708,7 +696,7 @@ pub fn draw_hud_into(image: &mut Image, hud: &Hud) {
     // Sbar_Draw: `if (sb_lines > 24) Sbar_DrawInventory ();` — viewsize 110
     // (sb_lines 24) keeps only the status strip, 120 (0) neither.
     if hud.sb_lines > 24 {
-        draw_sbar_inventory(image, hud, conchars.as_ref(), xf);
+        draw_sbar_inventory(image, hud, conchars, xf);
     }
 
     // ----- Status bar (the sbar block of Sbar_Draw) -------------------------
@@ -717,7 +705,7 @@ pub fn draw_hud_into(image: &mut Image, hud: &Hud) {
     // (Monsters/Secrets/Time/level), keeping the ibar above. (sbar.c:948-953.)
     if hud.health <= 0 || hud.show_scores {
         blit_named(image, wad, "scorebar", 0.0, 0.0, xf);
-        if let Some(cc) = &conchars {
+        if let Some(cc) = conchars {
             draw_solo_scoreboard(image, cc, hud, xf);
         }
         return;
@@ -830,7 +818,7 @@ pub fn draw_hud_into(image: &mut Image, hud: &Hud) {
 /// name. Positions are verbatim from the C (virtual sbar-space, y in 0..24): the
 /// "Monsters" / "Secrets" lines at x=8 (rows 4, 12), "Time" at x=184 row 4, and the
 /// level name right-justified ending at virtual x≈232 on row 12 (`232 - len*4`).
-fn draw_solo_scoreboard(image: &mut Image, conchars: &crate::wad::Qpic, hud: &Hud, xf: BarXf) {
+fn draw_solo_scoreboard(image: &mut Image, conchars: &[u8], hud: &Hud, xf: BarXf) {
     let draw = |image: &mut Image, vx: f32, vy: f32, s: &str| {
         for (i, &c) in s.as_bytes().iter().enumerate() {
             // Sbar_DrawString blits the raw ASCII glyph (space included, harmless).
@@ -1133,7 +1121,8 @@ mod tests {
             (x >> 5) as u8
         };
         let atlas = Qpic { width: 128, height: 128, data: (0..128 * 128).map(|_| next() % 4).collect() };
-        let pic = Qpic { width: 24, height: 24, data: (0..24 * 24).map(|_| next() | 0xf0).collect() };
+        let data: Vec<u8> = (0..24 * 24).map(|_| next() | 0xf0).collect();
+        let pic = crate::wad::QpicRef { width: 24, height: 24, data: &data };
         for &scale in &[0.5f32, 1.0, 1.37, 2.0, 2.5, 3.5, 4.0] {
             let inv = 1.0 / scale;
             for &(vx, vy, vy_top) in
@@ -1157,7 +1146,7 @@ mod tests {
                             }
                         }
                     }
-                    draw_sbar_char(&mut got, &atlas, ch, vx, vy, BarXf { scale, ox: 0.0, vy_top });
+                    draw_sbar_char(&mut got, &atlas.data, ch, vx, vy, BarXf { scale, ox: 0.0, vy_top });
                     assert!(got.pixels == want.pixels, "glyph {ch} scale {scale} ({vx},{vy}) top {vy_top}");
                 }
                 let mut want = Image::new(80, 64, 5);
@@ -1191,7 +1180,7 @@ mod tests {
         let mut data = vec![5u8; 9];
         data[3 + 1] = HUD_TRANSPARENT; // centre (row 1, col 1) transparent
         data[2 * 3 + 2] = 9; // bottom-right (row 2, col 2) opaque, distinct
-        let pic = Qpic { width: 3, height: 3, data };
+        let pic = crate::wad::QpicRef { width: 3, height: 3, data: &data };
 
         // scale 1, no vertical offset (vy_top = 0), placed at virtual (0,0).
         blit_qpic(&mut img, &pic, 0.0, 0.0, BarXf { scale: 1.0, ox: 0.0, vy_top: 0.0 });

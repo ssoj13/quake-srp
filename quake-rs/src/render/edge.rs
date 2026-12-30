@@ -156,6 +156,16 @@ struct Surf {
 }
 
 impl Surf {
+    // Keep the software double-precision sort out of the usual integer-only walk.
+    #[inline(never)]
+    fn in_front_of(&self, other: &Surf, edge_u: i64, fv: f32) -> bool {
+        let fu = (edge_u.wrapping_sub(0xFFFFF) as f32) as f64 * (1.0 / 1_048_576.0);
+        let zi_at = |t: &Surf| (t.d_ziorigin + fv * t.d_zistepv) as f64 + fu * t.d_zistepu as f64;
+        let newzi = zi_at(self);
+        let testzi = zi_at(other);
+        newzi * 0.99 >= testzi || (newzi * 1.01 >= testzi && self.d_zistepu >= other.d_zistepu)
+    }
+
     const ZERO: Surf = Surf {
         next: 0,
         prev: 0,
@@ -957,8 +967,7 @@ impl EdgeState {
             };
             if let Some(want_back) = want_back {
                 for fi in first..(first + c).min(bsp.faces.len()) {
-                    let back_face = bsp.faces[fi].side != 0;
-                    if back_face == want_back && self.face_visframe[fi] == self.framecount {
+                    if self.face_visframe[fi] == self.framecount && (bsp.faces[fi].side != 0) == want_back {
                         self.render_face(bsp, fi, clipflags);
                     }
                 }
@@ -1120,8 +1129,8 @@ impl EdgeState {
 
     /// `R_ClipEdge`: clip `pv0 -> pv1` against the planes of `chain`, noting
     /// where it leaves and enters the left and right sides, then emit it.
-    fn clip_edge(&mut self, pv0: Vec3, pv1: Vec3, chain: &[u8]) {
-        for (k, &pi) in chain.iter().enumerate() {
+    fn clip_edge(&mut self, mut pv0: Vec3, mut pv1: Vec3, chain: &[u8]) {
+        for &pi in chain {
             let clip = self.clip[pi as usize];
             let d0 = dot(pv0, clip.normal) - clip.dist;
             let d1 = dot(pv1, clip.normal) - clip.dist;
@@ -1143,8 +1152,8 @@ impl EdgeState {
                     self.r_rightclipped = true;
                     self.rightexit = clipvert;
                 }
-                self.clip_edge(pv0, clipvert, &chain[k + 1..]);
-                return;
+                pv1 = clipvert;
+                continue;
             }
             // point 0 is clipped
             if d1 < 0.0 {
@@ -1166,8 +1175,7 @@ impl EdgeState {
                 self.r_rightclipped = true;
                 self.rightenter = clipvert;
             }
-            self.clip_edge(clipvert, pv1, &chain[k + 1..]);
-            return;
+            pv0 = clipvert;
         }
         // add the edge
         self.emit_edge(pv0, pv1);
@@ -1216,15 +1224,14 @@ impl EdgeState {
         // brush model's edges are its own: qbsp shares edges within a model),
         // so a brush model's edges get no owner and write no cache entry.
         let world_edges = !self.insubmodel;
-        for i in 0..face.numedges.max(0) as usize {
-            let Some(&lindex) = usize::try_from(face.firstedge).ok().and_then(|f| bsp.surfedges.get(f + i)) else {
-                continue;
-            };
+        let Ok(first) = usize::try_from(face.firstedge) else { return };
+        let Some(edges) = bsp.surfedges.get(first..) else { return };
+        for &lindex in edges.iter().take(face.numedges.max(0) as usize) {
             let (ei, a, b) = if lindex > 0 { (lindex as usize, 0, 1) } else { ((-(lindex as i64)) as usize, 1, 0) };
             let Some(medge) = bsp.edges.get(ei) else { continue };
             self.r_pedge_owner = if world_edges { ei as u32 } else { NONE };
             // if the edge is cached, we can just reuse the edge
-            if !self.insubmodel {
+            if world_edges {
                 let off = self.cachededgeoffset[ei];
                 if off & FULLY_CLIPPED_CACHED != 0 {
                     if off & FRAMECOUNT_MASK == self.framecount & FRAMECOUNT_MASK {
@@ -1319,6 +1326,7 @@ struct FacePass<'p, 's, 'a> {
     sview: &'p ScreenProj,
     /// `D_DrawSurfaces`' view: the frame's axes, scales and centre.
     gview: GradView,
+    world_eye: Vec3,
     mipview: &'p MipView,
     ents: &'p [Ent<'a>],
     bits: &'p [u32],
@@ -1436,6 +1444,8 @@ impl EdgeState {
         let oldorigin = self.modelorg;
         let (base_vpn, base_vright, base_vup) = (self.vpn, self.vright, self.vup);
         let world_root = world.models.first().and_then(|m| m.headnode.first().copied()).unwrap_or(0);
+        let world_clip = self.clip;
+        let tree = has_tree(world);
         self.insubmodel = true;
         for (ei, e) in ents.iter().enumerate().skip(1) {
             let m = &e.bsp.models[e.model];
@@ -1451,6 +1461,12 @@ impl EdgeState {
             if clipflags == BMODEL_FULLY_CLIPPED {
                 continue;
             }
+            let top = if tree {
+                let Some(node) = self.split_entity_on_node(world, world_root, emins, emaxs) else { continue };
+                Some(node)
+            } else {
+                None
+            };
             self.currententity = ei as u32;
             self.modelorg = sub(self.r_origin, e.origin);
             // R_RotateBmodel: rotate modelorg and the view axes into the
@@ -1462,7 +1478,6 @@ impl EdgeState {
             self.vright = world::entity_rotate(&e.rotation, base_vright);
             self.vup = world::entity_rotate(&e.rotation, base_vup);
             self.transform_frustum();
-            let top = if !has_tree(world) { None } else { self.split_entity_on_node(world, world_root, emins, emaxs) };
             match top {
                 // Not a leaf: clipped to the world BSP.
                 Some(node) if node >= 0 => {
@@ -1473,26 +1488,24 @@ impl EdgeState {
                 Some(leaf) => self.draw_submodel_polygons(e, clipflags, self.leaf_key[(-1 - leaf) as usize]),
                 // No world tree (synthetic rooms): whole faces, sorted on 1/z
                 // with the world's (`render_world_flat`).
-                None if !has_tree(world) => self.draw_submodel_polygons(e, clipflags, 0),
-                None => {}
+                None => self.draw_submodel_polygons(e, clipflags, 0),
             }
             // put back world rotation and frustum clipping
             self.modelorg = oldorigin;
             self.vpn = base_vpn;
             self.vright = base_vright;
             self.vup = base_vup;
-            self.transform_frustum();
+            self.clip = world_clip;
         }
         self.insubmodel = false;
         self.currententity = 0;
     }
 
     /// The model's front faces (`psurf` loop with `BACKFACE_EPSILON`).
-    fn front_faces<'b>(&self, e: &'b Ent) -> impl Iterator<Item = usize> + 'b {
+    fn front_faces<'b>(modelorg: Vec3, e: &'b Ent) -> impl Iterator<Item = usize> + 'b {
         let m = &e.bsp.models[e.model];
         let f0 = m.firstface.max(0) as usize;
         let end = (f0 + m.numfaces.max(0) as usize).min(e.bsp.faces.len());
-        let modelorg = self.modelorg;
         (f0..end).filter(move |&fi| {
             let face = &e.bsp.faces[fi];
             let Some(plane) = usize::try_from(face.planenum).ok().and_then(|p| e.bsp.planes.get(p)) else {
@@ -1506,8 +1519,7 @@ impl EdgeState {
     /// `R_DrawSubmodelPolygons`: a model in one leaf, every front face keyed
     /// as that leaf (`R_RenderFace` with `insubmodel`).
     fn draw_submodel_polygons(&mut self, e: &Ent, clipflags: u32, key: i32) {
-        let faces: Vec<usize> = self.front_faces(e).collect();
-        for fi in faces {
+        for fi in Self::front_faces(self.modelorg, e) {
             self.r_currentkey = key;
             self.render_face(e.bsp, fi, clipflags);
         }
@@ -1516,8 +1528,7 @@ impl EdgeState {
     /// `R_DrawSolidClippedSubmodelPolygons`: each front face's edges, clipped
     /// down the world BSP from `topnode` into its leaves.
     fn draw_solid_clipped_submodel_polygons(&mut self, world: &Bsp, e: &Ent, topnode: i32) {
-        let faces: Vec<usize> = self.front_faces(e).collect();
-        for fi in faces {
+        for fi in Self::front_faces(self.modelorg, e) {
             let face = &e.bsp.faces[fi];
             // copy the edges to bedges, flipping if necessary so always
             // clockwise winding
@@ -1907,13 +1918,13 @@ impl EdgeState {
         bg.last_u = self.edge_head_u_shift20;
         let mut edge = self.edges[EDGE_HEAD as usize].next;
         while edge != EDGE_TAIL {
-            let Edge { surfs, next, .. } = self.edges[edge as usize];
+            let Edge { surfs, next, u, .. } = self.edges[edge as usize];
             if surfs[0] != 0 {
                 // it has a left surface, so a surface is going away for this span
-                self.trailing_edge(surfs[0], edge);
+                self.trailing_edge(surfs[0], (u >> 20) as i32);
             }
-            if surfs[0] == 0 || surfs[1] != 0 {
-                self.leading_edge(edge);
+            if surfs[1] != 0 {
+                self.leading_edge(surfs[1], u);
             }
             if step {
                 self.step_edge(edge);
@@ -1944,8 +1955,9 @@ impl EdgeState {
         }
     }
 
-    /// `R_TrailingEdge`: `surf` ends at `edge`.
-    fn trailing_edge(&mut self, surf: u32, edge: u32) {
+    /// `R_TrailingEdge`: `surf` ends at column `iu`.
+    #[inline]
+    fn trailing_edge(&mut self, surf: u32, iu: i32) {
         let s = &mut self.surfs[surf as usize];
         s.spanstate -= 1;
         // don't generate a span if this is an inverted span, with the end edge
@@ -1953,79 +1965,40 @@ impl EdgeState {
         if s.spanstate != 0 {
             return;
         }
+        let Surf { prev, next, last_u, .. } = *s;
         if surf == self.surfs[BACKGROUND as usize].next {
-            // emit a span (current top going away)
-            let iu = (self.edges[edge as usize].u >> 20) as i32;
-            let last_u = self.surfs[surf as usize].last_u;
             if iu > last_u {
                 self.emit_span(surf, last_u, iu - last_u);
             }
-            // set last_u on the surface below
-            let below = self.surfs[surf as usize].next;
-            self.surfs[below as usize].last_u = iu;
+            self.surfs[next as usize].last_u = iu;
         }
-        let Surf { prev, next, .. } = self.surfs[surf as usize];
         self.surfs[prev as usize].next = next;
         self.surfs[next as usize].prev = prev;
     }
 
     /// `R_LeadingEdge` (`R_LeadingEdge`'s sort: by key, and brush models in
     /// the same leaf by their `1/z` at the edge).
-    fn leading_edge(&mut self, edge: u32) {
-        let surf = self.edges[edge as usize].surfs[1];
-        if surf == 0 {
+    #[inline]
+    fn leading_edge(&mut self, surf: u32, edge_u: i64) {
+        let s = &mut self.surfs[surf as usize];
+        s.spanstate += 1;
+        // Inverted spans have already seen their trailing edge.
+        if s.spanstate != 1 {
             return;
         }
-        // it's adding a new surface in, so find the correct place
-        self.surfs[surf as usize].spanstate += 1;
-        // don't start a span if this is an inverted span, with the end edge
-        // preceding the start edge (that is, we've already seen the end edge)
-        if self.surfs[surf as usize].spanstate != 1 {
-            return;
-        }
-        let s = self.surfs[surf as usize];
-        let edge_u = self.edges[edge as usize].u;
-        // Compare 1/z in double precision only for tied brush models.
-        let in_front = |t: &Surf| {
-            let fu = (edge_u.wrapping_sub(0xFFFFF) as f32) as f64 * (1.0 / 1_048_576.0);
-            let fv = self.fv;
-            let zi_at = |t: &Surf| (t.d_ziorigin + fv * t.d_zistepv) as f64 + fu * t.d_zistepu as f64;
-            let newzi = zi_at(&s);
-            let testzi = zi_at(t);
-            if newzi * 0.99 >= testzi {
-                return true;
-            }
-            newzi * 1.01 >= testzi && s.d_zistepu >= t.d_zistepu
-        };
+        let s = &self.surfs[surf as usize];
         let mut surf2 = self.surfs[BACKGROUND as usize].next;
-        let mut newtop = false;
-        let s2 = self.surfs[surf2 as usize];
-        if s.key < s2.key || (s.insubmodel && s.key == s2.key && in_front(&s2)) {
-            newtop = true;
-        } else {
-            // continue_search
-            let mut budget = self.surfs.len() + 1;
-            loop {
-                loop {
-                    surf2 = self.surfs[surf2 as usize].next;
-                    budget -= 1;
-                    if s.key <= self.surfs[surf2 as usize].key || budget == 0 {
-                        break;
-                    }
-                }
-                let t = self.surfs[surf2 as usize];
-                if s.key == t.key && budget > 0 {
-                    // two surfaces on the same plane: the one already active is
-                    // in front, unless they are brush models, sorted on 1/z
-                    if s.insubmodel && in_front(&t) {
-                        break;
-                    }
-                    continue;
-                }
+        let mut budget = self.surfs.len() + 1;
+        while budget != 0 {
+            let t = &self.surfs[surf2 as usize];
+            // Ties keep the already active surface ahead, except for brush models.
+            if s.key < t.key || (s.key == t.key && s.insubmodel && s.in_front_of(t, edge_u, self.fv)) {
                 break;
             }
+            surf2 = t.next;
+            budget -= 1;
         }
-        if newtop {
+        if budget == self.surfs.len() + 1 {
             // emit a span (obscures current top)
             let iu = (edge_u >> 20) as i32;
             let last_u = self.surfs[surf2 as usize].last_u;
@@ -2082,7 +2055,8 @@ impl EdgeState {
         let (light_dir, _) = normalize([0.3, 0.5, 1.0]);
         let clear = R_CLEARCOLOR;
         let gview = self.grad_view();
-        let pass = FacePass { frame, sview: &sview, gview, mipview: &mipview, ents, bits, light_dir, clear };
+        let world_eye = gview.transform(self.r_origin);
+        let pass = FacePass { frame, sview: &sview, gview, world_eye, mipview: &mipview, ents, bits, light_dir, clear };
         let mut faces = 0u64;
         let mut surfs = Vec::with_capacity(self.surfs.len());
         if self.xray.capture {
@@ -2164,12 +2138,16 @@ impl EdgeState {
         // axes (`TransformVector (local_modelorg)`, before `R_RotateBmodel`
         // turns them), and the axes as turned for this entity (`e.rotation`:
         // the identity for the world and an unrotated brush model).
-        let transformed_modelorg = pass.gview.transform(sub(self.r_origin, e.origin));
-        let gview = GradView {
-            vright: world::entity_rotate(&e.rotation, pass.gview.vright),
-            vup: world::entity_rotate(&e.rotation, pass.gview.vup),
-            vpn: world::entity_rotate(&e.rotation, pass.gview.vpn),
-            ..pass.gview
+        let (transformed_modelorg, gview) = if s.ent == 0 {
+            (pass.world_eye, pass.gview)
+        } else {
+            let gview = GradView {
+                vright: world::entity_rotate(&e.rotation, pass.gview.vright),
+                vup: world::entity_rotate(&e.rotation, pass.gview.vup),
+                vpn: world::entity_rotate(&e.rotation, pass.gview.vpn),
+                ..pass.gview
+            };
+            (pass.gview.transform(sub(self.r_origin, e.origin)), gview)
         };
         let zi = FloatPlane { origin: s.d_ziorigin, stepu: s.d_zistepu, stepv: s.d_zistepv };
         let face_bits = if e.world_bsp { bits.get(fi).copied().unwrap_or(0) } else { 0 };
@@ -2184,13 +2162,45 @@ impl EdgeState {
         // rotated entity's rest-frame normal has to make the same trip back
         // out to world space the eye and the view axes made in — the inverse
         // rotation (identity for the world/an unrotated bmodel, same as above).
-        let normal = super::surf::face_normal(bsp, face).unwrap_or([0.0, 0.0, 1.0]);
-        let normal = world::entity_rotate_transpose(&e.rotation, normal);
-        let shade = (0.5 + 0.5 * dot(normal, light_dir).max(0.0)).min(1.0);
+        let shade = || {
+            let normal = super::surf::face_normal(bsp, face).unwrap_or([0.0, 0.0, 1.0]);
+            let normal = world::entity_rotate_transpose(&e.rotation, normal);
+            (0.5 + 0.5 * dot(normal, light_dir).max(0.0)).min(1.0)
+        };
         // The port's fallbacks for a face with no surface block (never id's
         // data) draw per pixel from analytic gradients in f64.
         let port_grads = || pass.port_grads(s);
         let turbulent = s.flags & SURF_DRAWTURB != 0;
+        let cached = |vecs: &[[f32; 4]; 2], block: SurfBlock, job| {
+            // The block is the face's `extents >> mip` texels from
+            // its `texturemins >> mip` (whole multiples of 16, so
+            // the shifts back are exact).
+            let miplevel = block.mip;
+            let face = GradFace {
+                vecs,
+                texturemins: block.texmins.map(|m| (m as i32) << miplevel),
+                extents: [(block.bw as i32) << miplevel, (block.bh as i32) << miplevel],
+                miplevel,
+            };
+            Paint::Cached { grads: calc_gradients(&gview, transformed_modelorg, face, zi), block, job }
+        };
+        // No dynamic lights marked on this world face. A warm block can
+        // skip the entire lightmap lookup, except for debug views and stats.
+        #[cfg(not(feature = "std"))]
+        if s.ent == 0
+            && face_bits == 0
+            && !turbulent
+            && self.xray.lightmaps.is_none()
+            && !prof.active()
+            && colormap.is_some_and(|cm| cm.len() >= super::light::COLORMAP_LEN)
+        {
+            if let Some((ti, index, _)) = tex {
+                let mip = mipview.level_for_nearzi(s.nearzi, ti);
+                if let Some(block) = caches.cached_world(fi, face, index, mip, light_styles, torches) {
+                    return cached(&ti.vecs, block, None);
+                }
+            }
+        }
         // Only walls are lightmapped (sky and liquids are TEX_SPECIAL).
         let lightmap: Option<LightMap> = if turbulent {
             None
@@ -2207,7 +2217,7 @@ impl EdgeState {
         let lightmap = match (self.xray.lightmaps, lightmap) {
             (Some(grey), Some(lightmap)) if !turbulent => {
                 return match port_grads() {
-                    Some(grads) => Paint::Flat { grads, colour: grey, shade, lightmap },
+                    Some(grads) => Paint::Flat { grads, colour: grey, shade: shade(), lightmap },
                     None => Paint::Fill(clear),
                 };
             }
@@ -2243,22 +2253,12 @@ impl EdgeState {
                 match found {
                     Surface::Block(block, job) => {
                         prof.add(|st| st.surf_hits += 1);
-                        // The block is the face's `extents >> mip` texels from
-                        // its `texturemins >> mip` (whole multiples of 16, so
-                        // the shifts back are exact).
-                        let miplevel = block.mip;
-                        let face = GradFace {
-                            vecs,
-                            texturemins: block.texmins.map(|m| (m as i32) << miplevel),
-                            extents: [(block.bw as i32) << miplevel, (block.bh as i32) << miplevel],
-                            miplevel,
-                        };
-                        Paint::Cached { grads: calc_gradients(&gview, transformed_modelorg, face, zi), block, job }
+                        cached(vecs, block, job)
                     }
                     Surface::PerPixel(lightmap) => {
                         prof.add(|st| st.surf_misses += 1);
                         match port_grads() {
-                            Some(grads) => Paint::Texels { grads, texture: Some(mt), shade, lightmap },
+                            Some(grads) => Paint::Texels { grads, texture: Some(mt), shade: shade(), lightmap },
                             None => Paint::Fill(clear),
                         }
                     }
@@ -2271,8 +2271,8 @@ impl EdgeState {
                 let key = ti.map(|t| t.miptex as i64).unwrap_or(face.texinfo as i64);
                 let colour = hash_index(key);
                 match (lightmap, port_grads()) {
-                    (Some(lm), Some(grads)) => Paint::Flat { grads, colour, shade, lightmap: lm },
-                    (None, _) => Paint::Fill(shade_index(scene.palette, colour, shade)),
+                    (Some(lm), Some(grads)) => Paint::Flat { grads, colour, shade: shade(), lightmap: lm },
+                    (None, _) => Paint::Fill(shade_index(scene.palette, colour, shade())),
                     (_, None) => Paint::Fill(clear),
                 }
             }

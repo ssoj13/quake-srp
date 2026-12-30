@@ -7,7 +7,7 @@
 
 use super::light::{COLORMAP_LEN, LIGHTSTYLES, r_light_point_hit};
 use super::polyse::{PolyFramebuffer, screen_box};
-use super::raster::{c_dtoi, c_ftoi};
+use super::raster::c_ftoi;
 use super::stats::Profiler;
 use super::{Camera, Frame, ViewGeom, horizontal_fov, nearest_index};
 use crate::bsp::Bsp;
@@ -235,7 +235,7 @@ impl AliasView {
     /// view's own) for the `fov` cvar `scr_fov`: projected as its view
     /// (`proj_w x proj_h`, the image's own unless it is a window onto a larger
     /// one, [`ViewGeom`]) and clipped to the image's `w x h`.
-    fn new(cam: &Camera, scr_fov: f32, geom: &ViewGeom, pixel_aspect: f32) -> AliasView {
+    pub(super) fn new(cam: &Camera, scr_fov: f32, geom: &ViewGeom, pixel_aspect: f32) -> AliasView {
         let (w, h) = (geom.proj_w, geom.proj_h);
         let (vpn, vright, vup) = cam.basis();
         // R_ViewChanged: horizontalFieldOfView, aliasxscale = vrect.width /
@@ -644,12 +644,12 @@ impl AliasDraw<'_> {
     /// `D_PolysetDraw` of the model into `fb`'s rows: the points, then the
     /// triangles (those that can reach the rows).
     pub(super) fn draw(&self, fb: &mut PolyFramebuffer) {
-        if !self.reach.is_some_and(|reach| fb.touches_box(&reach)) {
+        if cfg!(feature = "std") && !self.reach.is_some_and(|reach| fb.touches_box(&reach)) {
             return;
         }
         fb.draw_final_verts(&self.setup, &self.points);
         for t in &self.tris {
-            if fb.touches(&t.v) {
+            if !cfg!(feature = "std") || fb.touches(&t.v) {
                 fb.polyset_draw(&self.setup, t.v, t.facesfront);
             }
         }
@@ -787,7 +787,10 @@ fn alias_prepare<'a>(
             }
         }
     }
-    let reach = screen_box(points.iter().chain(tris.iter().flat_map(|t| &t.v)));
+    // Without std the sole band owns the entire view. Avoid two extra
+    // passes over the triangles to find which bands they intersect.
+    let reach =
+        if cfg!(feature = "std") { screen_box(points.iter().chain(tris.iter().flat_map(|t| &t.v))) } else { None };
     Some(AliasDraw { setup, points, tris, reach })
 }
 
@@ -856,7 +859,7 @@ fn alias_clip_screen(a: &FinalVert, b: &FinalVert, axis: usize, bound: i32) -> F
     // float is a float sum, then the double `+ 0.5`.
     for i in 0..6 {
         let x = p0.v[i] as f32 + p1.v[i].wrapping_sub(p0.v[i]) as f32 * scale;
-        out.v[i] = c_dtoi(f64::from(x) + 0.5);
+        out.v[i] = crate::math::c_ftoi_half(x);
     }
     out
 }
@@ -935,6 +938,7 @@ fn alias_clip_triangle(
 /// z-buffer.
 pub(super) fn prepare_alias_model<'a>(
     frame: &Frame<'_, 'a>,
+    view: &AliasView,
     inst: &ModelInstance<'a>,
     prof: &mut Profiler,
 ) -> Option<AliasDraw<'a>> {
@@ -942,7 +946,6 @@ pub(super) fn prepare_alias_model<'a>(
         return None;
     }
     let scene = frame.scene;
-    let view = AliasView::new(&frame.cam, frame.scr_fov(), &frame.geom, scene.options.aspect());
     let ent = AliasEntity {
         mdl: inst.mdl,
         origin: inst.origin,
@@ -954,8 +957,8 @@ pub(super) fn prepare_alias_model<'a>(
         color: inst.color,
     };
     prof.add(|s| s.alias_models += 1);
-    let mut placement = alias_setup_transform(&view, &ent);
-    placement.trivial_accept = alias_check_bbox(&view, &ent, &placement.matrix)?;
+    let mut placement = alias_setup_transform(view, &ent);
+    placement.trivial_accept = alias_check_bbox(view, &ent, &placement.matrix)?;
     prof.add(|s| {
         s.alias_accepted += 1;
         s.alias_tris += inst.mdl.header.numtris.max(0) as u64;
@@ -964,7 +967,7 @@ pub(super) fn prepare_alias_model<'a>(
     // R_AliasSetupSkin / R_AliasSetupFrame: `time = cl.time + syncbase`, a
     // double sum stored to a float.
     let time = (scene.time + f64::from(inst.syncbase)) as f32;
-    alias_prepare(&view, &ent, placement, light, false, time, scene.colormap)
+    alias_prepare(view, &ent, placement, light, false, time, scene.colormap)
 }
 
 /// `r_avertexnormals` (anorms.h): the 162 precomputed vertex normals an MDL
@@ -1072,12 +1075,15 @@ pub struct Viewmodel<'a> {
 /// against everything but a wall right against the eye. No gun when the `fov`
 /// cvar, `scr_fov`, is over 90 (`r_fov_greater_than_90`) — the cvar, not the
 /// view's field of view, which Hor+ widens past 90 on a wide screen.
-pub(super) fn prepare_viewmodel<'a>(frame: &Frame<'_, 'a>, vm: &Viewmodel<'a>) -> Option<AliasDraw<'a>> {
+pub(super) fn prepare_viewmodel<'a>(
+    frame: &Frame<'_, 'a>,
+    view: &AliasView,
+    vm: &Viewmodel<'a>,
+) -> Option<AliasDraw<'a>> {
     let (scene, cam, scr_fov) = (frame.scene, &frame.cam, frame.scr_fov());
     if frame.w == 0 || frame.h == 0 || scr_fov > 90.0 {
         return None;
     }
-    let view = AliasView::new(cam, scr_fov, &frame.geom, scene.options.aspect());
     let origin = [cam.pos[0] + vm.origin_ofs[0], cam.pos[1] + vm.origin_ofs[1], cam.pos[2] + vm.origin_ofs[2]];
     // CalcGunAngle's angles (pitch stored "backward", i.e. +up like the camera).
     let ent = AliasEntity {
@@ -1092,8 +1098,8 @@ pub(super) fn prepare_viewmodel<'a>(frame: &Frame<'_, 'a>, vm: &Viewmodel<'a>) -
     };
     let light = alias_entity_light(scene.world, origin, scene.light_styles, frame.torches, scene.dlights, true);
     // `cl.viewent`'s syncbase is 0.
-    let placement = alias_setup_transform(&view, &ent);
-    alias_prepare(&view, &ent, placement, light, true, scene.time as f32, scene.colormap)
+    let placement = alias_setup_transform(view, &ent);
+    alias_prepare(view, &ent, placement, light, true, scene.time as f32, scene.colormap)
 }
 
 #[cfg(test)]

@@ -205,8 +205,37 @@ pub(crate) fn blit_scaled(
     let (iw, ih) = (image.w as i64, image.h as i64);
     // Destination columns on the image, then only while the source column is
     // inside the rectangle (the map never decreases, so that is a prefix).
-    let dx_lo = (-dst_x0).clamp(0, dst_w.max(0));
-    let dx_hi = (iw - dst_x0).clamp(dx_lo, dst_w.max(0));
+    let dx_lo = dst_x0.saturating_neg().clamp(0, dst_w.max(0));
+    let dx_hi = iw.saturating_sub(dst_x0).clamp(dx_lo, dst_w.max(0));
+    // At native scale every visible run is contiguous. Skip the column
+    // map, and copy opaque backgrounds a row at a time.
+    if inv_scale == 1.0 && dx_hi <= 1 << 24 && dst_h <= 1 << 24 {
+        let dx_hi = dx_hi.min(sw as i64);
+        if dx_lo >= dx_hi {
+            return;
+        }
+        let x = (dst_x0 + dx_lo) as usize;
+        let width = (dx_hi - dx_lo) as usize;
+        let dy_lo = dst_y0.saturating_neg().max(0);
+        let dy_hi = dst_h.min(sh as i64).min(ih.saturating_sub(dst_y0));
+        for dy in dy_lo..dy_hi {
+            let row0 = (sy0 + dy as usize) * stride + sx0;
+            let Some(row) = src.get(row0..row0 + sw) else { continue };
+            let from = &row[dx_lo as usize..dx_hi as usize];
+            let at = (dst_y0 + dy) as usize * image.w + x;
+            let Some(to) = image.pixels.get_mut(at..at + width) else { continue };
+            if width >= 64 && !from.contains(&transparent) {
+                to.copy_from_slice(from);
+            } else {
+                for (out, &t) in to.iter_mut().zip(from) {
+                    if t != transparent {
+                        *out = t;
+                    }
+                }
+            }
+        }
+        return;
+    }
     let cols: Vec<usize> =
         (dx_lo..dx_hi).map(|dx| (dx as f32 * inv_scale) as usize).take_while(|&sx| sx < sw).collect();
     if cols.is_empty() {
@@ -255,12 +284,12 @@ pub(crate) fn blit_scaled(
 /// `quaketool`'s menu path builds it. A missing/short lump yields `None` and the
 /// ammo-count text simply doesn't draw (graceful degrade).
 pub fn conchars_pic(wad: &crate::wad::Wad2) -> Option<crate::wad::Qpic> {
+    Some(crate::wad::Qpic { width: 128, height: 128, data: conchars_data(wad)?.to_vec() })
+}
+
+pub(crate) fn conchars_data(wad: &crate::wad::Wad2) -> Option<&[u8]> {
     let lump = wad.lump("conchars")?;
-    let data = wad.lump_data(lump).ok()?;
-    if data.len() < 128 * 128 {
-        return None;
-    }
-    Some(crate::wad::Qpic { width: 128, height: 128, data: data[..128 * 128].to_vec() })
+    wad.lump_data(lump).ok()?.get(..128 * 128)
 }
 
 /// The virtual screen width/height the menu is authored against (Quake's fixed

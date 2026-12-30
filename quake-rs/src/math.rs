@@ -270,6 +270,10 @@ pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
 pub fn angle_vectors_f32(angles: Vec3) -> (Vec3, Vec3, Vec3) {
     let factor = core::f64::consts::PI * 2.0 / 360.0;
     let sin_cos = |a: f32| {
+        // Most entity orientations have no pitch or roll. Preserve signed zero.
+        if a == 0.0 {
+            return (a, 1.0);
+        }
         let angle = f64::from((f64::from(a) * factor) as f32);
         (angle.sin() as f32, angle.cos() as f32)
     };
@@ -545,6 +549,23 @@ pub fn c_ftoi(x: f64) -> i32 {
     if x > -2_147_483_649.0 && x < 2_147_483_648.0 { x as i32 } else { i32::MIN }
 }
 
+/// C's `(int)(x + 0.5)` for a float promoted to double. On a single-precision
+/// FPU the integer part fits exactly back in f32 (large floats already have
+/// no fraction). Compare the remainder instead of paying for soft doubles.
+/// Negative exact integers advance by one because the cast truncates to zero.
+#[inline]
+pub(crate) fn c_ftoi_half(x: f32) -> i32 {
+    if cfg!(feature = "std") {
+        return c_ftoi(f64::from(x) + 0.5);
+    }
+    if !(-2_147_483_648.0..2_147_483_648.0).contains(&x) {
+        return i32::MIN;
+    }
+    let i = x as i32;
+    let r = x - i as f32;
+    i + i32::from(if i < 0 { r > -0.5 } else { r >= 0.5 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,6 +579,18 @@ mod tests {
         assert_eq!(c_ftoi(3.0e9), i32::MIN);
         assert_eq!(c_ftoi(-3.0e9), i32::MIN);
         assert_eq!(c_ftoi(f64::NAN), i32::MIN);
+    }
+
+    #[test]
+    fn half_offset_matches_promoted_double() {
+        for x in [0., 0.5, 1., 1.5, 31.5, 1023.5, 8_388_608., 16_777_216., 2_147_483_648., f32::INFINITY, f32::NAN] {
+            for bits in [x.to_bits().saturating_sub(1), x.to_bits(), x.to_bits() + 1] {
+                let x = f32::from_bits(bits);
+                for v in [x, -x] {
+                    assert_eq!(c_ftoi_half(v), c_ftoi(f64::from(v) + 0.5), "{v}");
+                }
+            }
+        }
     }
 
     fn approx(a: f32, b: f32) -> bool {

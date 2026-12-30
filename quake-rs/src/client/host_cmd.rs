@@ -171,7 +171,7 @@ pub fn build_walk_map(
     sound: &mut Vec<SoundCall>,
     max_edicts: usize,
 ) -> Option<Walk> {
-    let read = |n: &str| pak.read_file(n).ok().flatten();
+    let read = |n: &str| pak.read_view(n).ok().flatten();
     let bsp = Rc::new(Bsp::parse(&read(map)?).ok()?);
     let progs = Progs::parse(&read("progs.dat")?).ok()?;
 
@@ -254,7 +254,7 @@ pub fn try_changelevel(w: &mut Walk, next_map: &str, sound: &mut Vec<SoundCall>)
     // e1m1 would silently revert to Normal). Mirrors how serverflags is carried.
     let skill = w.server.skill();
 
-    let read = |n: &str| w.pak.read_file(n).ok().flatten();
+    let read = |n: &str| w.pak.read_view(n).ok().flatten();
     // The QuakeC `changelevel(map)` carries the BARE map name (e.g. "e1m1", from
     // the trigger's `map` key), but the pak stores it as "maps/e1m1.bsp". Build
     // the pak path (tolerating an already-qualified name). Without this the read
@@ -398,7 +398,7 @@ pub fn try_restart(w: &mut Walk, sound: &mut Vec<SoundCall>) {
     // on this level before dying is lost, as in id's game.
     let serverflags = w.server.level_entry_serverflags();
     let skill = w.server.skill();
-    let read = |n: &str| w.pak.read_file(n).ok().flatten();
+    let read = |n: &str| w.pak.read_view(n).ok().flatten();
     let Some(map_bytes) = read(&w.map_name) else { return };
     let Some(render_bsp) = Bsp::parse(&map_bytes).ok().map(Rc::new) else { return };
     drop(map_bytes);
@@ -498,7 +498,7 @@ pub fn build_walk_savegame(
         return Err(format!("Savegame is version {}, not {}", sg.version, SAVEGAME_VERSION));
     }
     let couldnt = || "Couldn't load map".to_string(); // SV_SpawnServer failure
-    let read = |n: &str| pak.read_file(n).ok().flatten();
+    let read = |n: &str| pak.read_view(n).ok().flatten();
     let map = format!("maps/{}.bsp", sg.map_name);
     let map_bytes = read(&map).ok_or_else(couldnt)?;
     let render_bsp = Rc::new(Bsp::parse(&map_bytes).map_err(|_| couldnt())?);

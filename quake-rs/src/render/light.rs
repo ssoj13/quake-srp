@@ -103,8 +103,9 @@ impl LightMap<'_> {
         let lxf = ((s - self.texmins[0]) / 16.0).clamp(0.0, max_x);
         let lyf = ((t - self.texmins[1]) / 16.0).clamp(0.0, max_y);
 
-        let x0 = lxf.floor() as usize;
-        let y0 = lyf.floor() as usize;
+        // Both coordinates are nonnegative after clamping.
+        let x0 = lxf as usize;
+        let y0 = lyf as usize;
         let x1 = (x0 + 1).min(self.lmw.saturating_sub(1));
         let y1 = (y0 + 1).min(self.lmh.saturating_sub(1));
         let fx = lxf - x0 as f32;
@@ -136,13 +137,22 @@ impl LightMap<'_> {
     pub(super) fn blocklights_into(&self, out: &mut Vec<i32>) {
         let n = self.lmw * self.lmh;
         out.clear();
-        out.extend((0..n).map(|i| {
-            let bl = (self.luxels.at(i) as f64 * 256.0).round();
-            // `bl` is at most a few million, so the i64 is exact; a non-finite
-            // luxel (never produced) saturates and lands on a clamp.
-            let t = (65280 - bl as i64) >> (8 - VID_CBITS);
-            t.clamp(1 << 6, 65280 >> (8 - VID_CBITS)) as i32
-        }));
+        // Multiplication by a power of two is exact for all luxels between
+        // the clamps. Keep the static path integral and the styled path in
+        // f32 so 32-bit targets need no software double or i64 conversions.
+        match &self.luxels {
+            Luxels::Static(samples) => {
+                out.extend(samples.iter().take(n).map(|&x| (255 - i32::from(x)).max(1) << VID_CBITS));
+            }
+            Luxels::Owned(samples) => {
+                out.extend(samples.iter().take(n).map(|&x| {
+                    let bl = ((x * 256.0).round() as u32).min(65280);
+                    ((65280 - bl) >> (8 - VID_CBITS)).max(1 << 6) as i32
+                }));
+            }
+        }
+        // Missing samples read as 255, the brightest row.
+        out.resize(n, 1 << 6);
     }
 }
 
@@ -310,6 +320,10 @@ fn add_dynamic_lights(
         for t in 0..lmh {
             // C: `td = local[1] - t*16;` into an int (truncation), then abs.
             let td = ((local1 - (t * 16) as f32) as i32).abs();
+            // Every estimate below is at least td.
+            if td as f32 >= reach {
+                continue;
+            }
             for s in 0..lmw {
                 let sd = ((local0 - (s * 16) as f32) as i32).abs();
                 let dist2 = if sd > td { sd + (td >> 1) } else { td + (sd >> 1) } as f32;
@@ -1859,6 +1873,25 @@ mod tests {
         let lm = LightMap { luxels: Luxels::Owned(owned), lmw: 2, lmh: 2, texmins: [0.0, 0.0] };
         lm.blocklights_into(&mut out);
         assert_eq!(out, [9720, 9470, 64, 64]);
+    }
+
+    #[test]
+    fn blocklights_match_double_rounding_including_half_steps_and_short_rows() {
+        let mut out = Vec::new();
+        for i in 0..=255 {
+            let bytes = [i];
+            let lm = LightMap { luxels: Luxels::Static(&bytes), lmw: 2, lmh: 1, texmins: [0.0; 2] };
+            lm.blocklights_into(&mut out);
+            assert_eq!(out, [((65280 - i32::from(i) * 256) >> 2).max(64), 64]);
+        }
+        let values: Vec<_> = (-2..=130562).map(|i| i as f32 / 512.0).collect();
+        let expected: Vec<_> = values
+            .iter()
+            .map(|&x| ((65280 - (x as f64 * 256.0).round() as i64) >> 2).clamp(64, 16320) as i32)
+            .collect();
+        let lm = LightMap { luxels: Luxels::Owned(values), lmw: expected.len(), lmh: 1, texmins: [0.0; 2] };
+        lm.blocklights_into(&mut out);
+        assert_eq!(out, expected);
     }
 
     #[test]

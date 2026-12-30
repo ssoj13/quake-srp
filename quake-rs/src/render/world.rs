@@ -81,6 +81,9 @@ pub(super) const IDENTITY_ROTATION: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0,
 /// id's `double` promotion of `M_PI` through the angle-to-radians multiply.
 #[must_use]
 pub(super) fn entity_rotation_matrix(angles: Vec3) -> [[f32; 3]; 3] {
+    if angles == [0.0; 3] {
+        return IDENTITY_ROTATION;
+    }
     let factor = core::f64::consts::PI * 2.0 / 360.0;
 
     // yaw: rotation about Z.

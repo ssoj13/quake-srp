@@ -563,7 +563,7 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
             w.beams.parse_beam(ev.entity, bm, ev.pos, ev.end, now);
             let name = bm.model_name();
             if !w.model_cache.contains_key(name) {
-                let parsed = w.pak.read_file(name).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
+                let parsed = w.pak.read_view(name).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
                 w.model_cache.insert(name.to_string(), parsed);
             }
             continue; // beams spawn no particles / sounds / dlights here
@@ -645,17 +645,17 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
     let statics = statics.filter(|m| !m.ends_with(".mdl"));
     for m in live.chain(statics) {
         if m.ends_with(".mdl") && !w.model_cache.contains_key(m) {
-            let parsed = w.pak.read_file(m).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
+            let parsed = w.pak.read_view(m).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
             w.model_cache.insert(m.to_string(), parsed);
         } else if m.ends_with(".bsp") && m != w.map_name && !w.bmodel_cache.contains_key(m) {
             // An external brush-model item box (maps/b_*.bsp). Parse once and cache;
             // a missing/unparseable box stores `None` so we never re-read or panic.
-            let parsed = w.pak.read_file(m).ok().flatten().and_then(|b| Bsp::parse(&b).ok());
+            let parsed = w.pak.read_view(m).ok().flatten().and_then(|b| Bsp::parse(&b).ok());
             w.bmodel_cache.insert(m.to_string(), parsed);
         } else if m.ends_with(".spr") && !w.sprite_cache.contains_key(m) {
             // A sprite-model entity (progs/s_explod.spr explosion flash, bubbles).
             // Parse once and cache; None on missing/unparseable.
-            let parsed = w.pak.read_file(m).ok().flatten().and_then(|b| crate::spr::Sprite::parse(&b).ok());
+            let parsed = w.pak.read_view(m).ok().flatten().and_then(|b| crate::spr::Sprite::parse(&b).ok());
             w.sprite_cache.insert(m.to_string(), parsed);
         }
     }
@@ -663,7 +663,7 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
     // The player's first-person weapon viewmodel ("progs/v_shot.mdl" etc.) lives
     // on the `weaponmodel` field (separate from `model`); cache it like any MDL.
     if weapon_name.ends_with(".mdl") && !w.model_cache.contains_key(&weapon_name) {
-        let parsed = w.pak.read_file(&weapon_name).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
+        let parsed = w.pak.read_view(&weapon_name).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
         w.model_cache.insert(weapon_name.clone(), parsed);
     }
     let weapon_frame = w.server.vm.ent_float(w.player, w.server.vm.fo().weaponframe).max(0.0) as usize;
@@ -1005,7 +1005,7 @@ fn client_frame(w: &mut Walk, host_frametime: f64, menu_up: bool, vid: &Vid, dra
                 StaticDraw::Alias(d) => {
                     #[cfg(not(feature = "std"))]
                     if !w.model_cache.contains_key(&d.0) {
-                        let model = w.pak.read_file(&d.0).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
+                        let model = w.pak.read_view(&d.0).ok().flatten().and_then(|b| Mdl::parse(&b).ok());
                         w.model_cache.insert(d.0.clone(), model);
                     }
                     descs.push(d);

@@ -93,6 +93,13 @@ pub struct Qpic {
     pub data: Vec<u8>,
 }
 
+/// A HUD picture borrowed directly from a resident WAD.
+pub(crate) struct QpicRef<'a> {
+    pub width: i32,
+    pub height: i32,
+    pub data: &'a [u8],
+}
+
 impl Qpic {
     /// Parse a raw `qpic_t` / `.lmp` picture out of `bytes`.
     ///
@@ -223,6 +230,10 @@ impl Wad2 {
     /// recover, and surface "not found" as an error only where the caller needs
     /// the payload (see [`qpic`](Wad2::qpic)).
     pub fn lump(&self, name: &str) -> Option<&LumpInfo> {
+        // HUD lookups usually pass a literal already in W_CleanupName form.
+        if name.len() <= NAME_LEN && name.bytes().all(|b| b.is_ascii() && b != 0 && !b.is_ascii_uppercase()) {
+            return self.lumps.iter().find(|l| l.name == name);
+        }
         let clean = Self::cleanup_name(name);
         self.lumps.iter().find(|l| l.name == clean)
     }
@@ -257,6 +268,11 @@ impl Wad2 {
     /// then the following `width * height` bytes of pixel data. The C engine
     /// would `Sys_Error` if the lump were missing; we return a [`QError`].
     pub fn qpic(&self, name: &str) -> Result<Qpic> {
+        let QpicRef { width, height, data } = self.qpic_ref(name)?;
+        Ok(Qpic { width, height, data: data.to_vec() })
+    }
+
+    pub(crate) fn qpic_ref(&self, name: &str) -> Result<QpicRef<'_>> {
         let lump = self.lump(name).ok_or_else(|| QError::invalid(format!("wad: lump '{name}' not found")))?;
 
         if lump.typ != TYP_QPIC {
@@ -278,9 +294,9 @@ impl Wad2 {
         }
         let pixels =
             (width as usize).checked_mul(height as usize).ok_or_else(|| QError::invalid("wad: qpic size overflow"))?;
-        let data = r.take(pixels)?.to_vec();
+        let data = r.take(pixels)?;
 
-        Ok(Qpic { width, height, data })
+        Ok(QpicRef { width, height, data })
     }
 }
 

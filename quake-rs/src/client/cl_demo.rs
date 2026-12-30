@@ -14,6 +14,7 @@
 
 #[cfg(not(feature = "std"))]
 use crate::prelude::*;
+use alloc::borrow::Cow;
 
 use crate::bsp::Bsp;
 use crate::cd_audio::CdCall;
@@ -98,7 +99,7 @@ pub fn build_timedemo(pak: Pak, name: &str, sound: &mut Vec<SoundCall>) -> Optio
 /// Replay one map from a recording with a bounded window of decoded messages.
 /// Drop the player when `at_end` reports true before loading another map.
 pub struct StreamingDemo {
-    bytes: Vec<u8>,
+    bytes: Cow<'static, [u8]>,
     decoder: crate::demo::DemoDecoder,
     play: DemoPlay,
     eof: bool,
@@ -106,7 +107,7 @@ pub struct StreamingDemo {
 
 impl StreamingDemo {
     pub fn open(pak: Pak, name: &str, sound: &mut Vec<SoundCall>) -> Option<Self> {
-        let bytes = pak.read_file(name).ok()??;
+        let bytes = pak.read_view(name).ok()??;
         let mut decoder = crate::demo::DemoDecoder::new(&bytes).ok()?;
         let first = decoder.next(&bytes).ok()??;
         // The first tick normally appends a current message and a lookahead.
@@ -166,13 +167,13 @@ fn build_demo_with(
     sound: &mut Vec<SoundCall>,
     parse: impl Fn(&[u8]) -> Option<crate::demo::Demo>,
 ) -> Option<DemoPlay> {
-    let read = |n: &str| pak.read_file(n).ok().flatten();
+    let read = |n: &str| pak.read_view(n).ok().flatten();
     let demo = parse(&read(name)?)?;
     prepare_demo(pak, demo, sound)
 }
 
 fn prepare_demo(pak: Pak, demo: crate::demo::Demo, sound: &mut Vec<SoundCall>) -> Option<DemoPlay> {
-    let read = |n: &str| pak.read_file(n).ok().flatten();
+    let read = |n: &str| pak.read_view(n).ok().flatten();
     let map = demo.map_name()?.to_string();
     let bsp = Bsp::parse(&read(&map)?).ok()?;
     let palette = render::parse_palette(&read("gfx/palette.lmp")?)?;
@@ -217,12 +218,12 @@ fn prepare_demo(pak: Pak, demo: crate::demo::Demo, sound: &mut Vec<SoundCall>) -
     }
     // The overlay assets for a recorded intermission/finale (each optional —
     // a demo without one never touches them).
-    let gfx_wad = read("gfx.wad").and_then(|b| crate::wad::Wad2::parse(b).ok());
+    let gfx_wad = read("gfx.wad").and_then(|b| crate::wad::Wad2::parse(b.into_owned()).ok());
     let conchars = gfx_wad.as_ref().and_then(render::conchars_pic);
     let lmp = |n: &str| -> Option<Qpic> { read(n).and_then(|b| Qpic::parse(&b).ok()) };
     // Resolve everything that reads the pak BEFORE the struct literal so the
     // `read`/`lmp` closure borrows end and `pak` can move into the DemoPlay.
-    let colormap = read("gfx/colormap.lmp");
+    let colormap = read("gfx/colormap.lmp").map(Cow::into_owned);
     let pic_complete = lmp("gfx/complete.lmp");
     let pic_inter = lmp("gfx/inter.lmp");
     let pic_finale = lmp("gfx/finale.lmp");
@@ -716,7 +717,7 @@ fn sync_demo_models(d: &mut DemoPlay) {
             }
         }
     }
-    let read = |name: &str| d.pak.read_file(name).ok().flatten();
+    let read = |name: &str| d.pak.read_view(name).ok().flatten();
     for (i, name) in names.iter().enumerate() {
         if !wanted[i] {
             continue;
@@ -1481,7 +1482,7 @@ mod tests {
         let mut full = playback(parse_demo(&bytes).unwrap().frames);
         let mut decoder = crate::demo::DemoDecoder::new(&bytes).unwrap();
         let first = decoder.next(&bytes).unwrap().unwrap();
-        let mut stream = StreamingDemo { bytes, decoder, play: playback(vec![first]), eof: false };
+        let mut stream = StreamingDemo { bytes: bytes.into(), decoder, play: playback(vec![first]), eof: false };
         for dt in [0.04, 0.08, 0.17, 0.025].into_iter().cycle().take(100) {
             let expected = demo_frame(&mut full, dt, false, &VID);
             let actual = stream.frame(dt, false, &VID).unwrap();

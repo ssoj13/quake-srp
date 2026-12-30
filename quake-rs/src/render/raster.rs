@@ -470,12 +470,6 @@ pub(super) fn c_ftoi(x: f32) -> i32 {
     if x < 2_147_483_648.0 { x as i32 } else { i32::MIN }
 }
 
-/// `(int)x` of a C `double` (`cvttsd2si`): as [`c_ftoi`].
-#[inline]
-pub(super) fn c_dtoi(x: f64) -> i32 {
-    if x < 2_147_483_648.0 { x as i32 } else { i32::MIN }
-}
-
 /// A screen-space plane as `D_CalcGradients` and `R_RenderFace` leave it, in
 /// id's floats: its value at pixel `(u, v)` (id's pixel centres are on the
 /// integers) is `origin + v*stepv + u*stepu`, evaluated in that order as
@@ -556,7 +550,8 @@ pub(super) struct GradFace<'v> {
 /// 8 units of 16.16), which the conversion to `fixed16_t` truncates.
 pub(super) fn calc_gradients(view: &GradView, transformed_modelorg: Vec3, face: GradFace, zi: FloatPlane) -> SurfGrads {
     let GradFace { vecs, texturemins, extents, miplevel } = face;
-    let mipscale = 1.0 / (1u32 << miplevel) as f32;
+    // 2^-miplevel (levels 0..3), with no float division per face.
+    let mipscale = f32::from_bits(1.0f32.to_bits() - (miplevel << 23));
     let axis = |k: usize| view.transform([vecs[k][0], vecs[k][1], vecs[k][2]]);
     let (p_saxis, p_taxis) = (axis(0), axis(1));
     let t = view.xscaleinv * mipscale;
@@ -567,7 +562,7 @@ pub(super) fn calc_gradients(view: &GradView, transformed_modelorg: Vec3, face: 
     let p_temp1 = transformed_modelorg.map(|c| c * mipscale);
     let t = 65536.0 * mipscale;
     let adjust = |a: Vec3, k: usize| {
-        let eye = c_dtoi(f64::from(dot(p_temp1, a) * 65536.0) + 0.5);
+        let eye = crate::math::c_ftoi_half(dot(p_temp1, a) * 65536.0);
         let mins = (texturemins[k] << 16) >> miplevel;
         c_ftoi(eye.wrapping_sub(mins) as f32 + vecs[k][3] * t)
     };
@@ -1611,6 +1606,17 @@ pub(super) fn span_tile(
     true
 }
 
+// Under cache pressure the direct wall sampler may run for many pixels.
+// Keep its i64 saturation for extreme projections only.
+#[inline]
+fn wrap_projected(v: f32, n: usize) -> usize {
+    if v.abs() < 2_147_483_648.0 && n <= i32::MAX as usize {
+        wrap_texel(v as i32, n)
+    } else {
+        (v as i64).rem_euclid(n as i64) as usize
+    }
+}
+
 /// A wall with no surface-cache block (no colormap, no lightmap, or over the
 /// block size cap — never in id's maps), per pixel: the texel at the exact
 /// perspective, lit by the lightmap's factor (or `shade`) through the colormap
@@ -1639,8 +1645,8 @@ pub(super) fn span_tex(
         let z = 1.0 / zi;
         let s = (sz * z + st_eye[0]) as f32;
         let t = (tz * z + st_eye[1]) as f32;
-        let tx = (s as i64).rem_euclid(tw as i64) as usize;
-        let ty = (t as i64).rem_euclid(th as i64) as usize;
+        let tx = wrap_projected(s, tw);
+        let ty = wrap_projected(t, th);
         let texel = pixels.get(ty * tw + tx).copied().unwrap_or(0);
         let brightness = match lightmap {
             Some(lm) => lm.factor_at(s, t),
@@ -2722,6 +2728,9 @@ mod tests {
     #[test]
     fn wrap_texel_matches_rem_euclid_for_every_modulus() {
         for n in [1usize, 2, 4, 8, 64, 128, 3, 5, 60, 96] {
+            for x in [-1e15, -2_147_483_648.0, -5.5, 0.0, 5.5, 2_147_483_648.0, 1e15, f32::INFINITY, f32::NAN] {
+                assert_eq!(wrap_projected(x, n), (x as i64).rem_euclid(n as i64) as usize);
+            }
             for v in [-200i32, -65, -64, -63, -1, 0, 1, 63, 64, 65, 200, i32::MIN / 2, i32::MAX / 2] {
                 assert_eq!(wrap_texel(v, n), v.rem_euclid(n as i32) as usize, "n={n} v={v}");
             }

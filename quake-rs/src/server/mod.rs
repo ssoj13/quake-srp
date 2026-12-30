@@ -425,7 +425,7 @@ pub struct WorldModel {
 /// failures). `None` for a missing or unreadable file (id's `Sys_Error`) and
 /// for bounds `SetMinMaxSize` would reject as backwards.
 fn model_file_bounds(pak: &crate::pak::Pak, name: &str) -> Option<(Vec3, Vec3)> {
-    let bytes = pak.read_file(name).ok().flatten()?;
+    let bytes = pak.read_view(name).ok().flatten()?;
     match bytes.get(..4)? {
         b"IDPO" => Some(([-16.0; 3], [16.0; 3])),
         b"IDSP" => {

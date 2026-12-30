@@ -1660,26 +1660,37 @@ impl<'a> Entities<'a> {
     /// the sprites' clipped polygons and spans, the particles' squares.
     fn prepare(frame: &Frame<'_, 'a>, prof: &mut stats::Profiler) -> Entities<'a> {
         let scene = frame.scene;
+        let opts = &scene.options;
+        // All alias models, including the gun, have the same camera and projection.
+        let alias_view = alias::AliasView::new(&frame.cam, frame.scr_fov(), &frame.geom, opts.aspect());
         let models = (scene.models.iter().enumerate())
-            .filter_map(|(i, inst)| Some((i, prepare_alias_model(frame, inst, prof)?)))
+            .filter_map(|(i, inst)| Some((i, prepare_alias_model(frame, &alias_view, inst, prof)?)))
             .collect();
         let ts = prof.now();
-        let view = SpriteView::new(frame);
-        let mut sprites: Vec<_> = (scene.sprites.iter())
-            // R_GetSpriteframe: `time = cl.time + syncbase`, stored to a float.
-            .filter_map(|inst| {
-                let time = (scene.time + f64::from(inst.syncbase)) as f32;
-                Some((inst.models_before, SpriteDraw::prepare(&view, inst, time)?))
-            })
-            .collect();
-        sprites.sort_by_key(|&(before, _)| before);
+        let sprites = if scene.sprites.is_empty() {
+            Vec::new()
+        } else {
+            let view = SpriteView::new(frame);
+            let mut sprites: Vec<_> = (scene.sprites.iter())
+                // R_GetSpriteframe: `time = cl.time + syncbase`, stored to a float.
+                .filter_map(|inst| {
+                    let time = (scene.time + f64::from(inst.syncbase)) as f32;
+                    Some((inst.models_before, SpriteDraw::prepare(&view, inst, time)?))
+                })
+                .collect();
+            sprites.sort_by_key(|&(before, _)| before);
+            sprites
+        };
         if let Some(t) = ts {
             prof.add(|s| s.sprite_ns += t.elapsed().as_nanos() as u64);
         }
-        let opts = &scene.options;
-        let proj = part::ParticleProjection::in_view(&frame.cam, &frame.geom, opts.aspect(), opts.video.hires);
-        let particles = part::project_particles(&frame.cam, &proj, scene.particles);
-        let gun = scene.viewmodel.as_ref().and_then(|vm| prepare_viewmodel(frame, vm));
+        let particles = if scene.particles.is_empty() {
+            Vec::new()
+        } else {
+            let proj = part::ParticleProjection::in_view(&frame.cam, &frame.geom, opts.aspect(), opts.video.hires);
+            part::project_particles(&frame.cam, &proj, scene.particles)
+        };
+        let gun = scene.viewmodel.as_ref().and_then(|vm| prepare_viewmodel(frame, &alias_view, vm));
         Entities { models, sprites, particles, gun }
     }
 

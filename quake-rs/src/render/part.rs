@@ -84,20 +84,14 @@ pub(super) fn project_particles(cam: &Camera, proj: &ParticleProjection, particl
     let mut dots = Vec::with_capacity(particles.len());
     for &(p, color) in particles {
         let local = sub(p, cam.pos);
-        let t = [dot(local, pright), dot(local, pup), dot(local, forward)];
-        if t[2] < PARTICLE_Z_CLIP {
-            continue; // (a NaN depth fails the finite test below)
-        }
-        let zi = 1.0 / t[2];
-        // `(int)(xcenter + zi * transformed[0] + 0.5)`: a float sum, then the
-        // double `+ 0.5`.
-        let fu = f64::from(proj.xcenter + zi * t[0]) + 0.5;
-        let fv = f64::from(proj.ycenter - zi * t[1]) + 0.5;
-        if !(fu.is_finite() && fv.is_finite()) {
+        let depth = dot(local, forward);
+        if depth < PARTICLE_Z_CLIP {
             continue;
         }
-        // (int) truncates toward zero, as `as` does for in-range values.
-        let (u, v) = (fu as i64, fv as i64);
+        let zi = 1.0 / depth;
+        // Non-finite coordinates yield i32::MIN and fail the clip below.
+        let u = i64::from(crate::math::c_ftoi_half(proj.xcenter + zi * dot(local, pright)));
+        let v = i64::from(crate::math::c_ftoi_half(proj.ycenter - zi * dot(local, pup)));
         if v > proj.vrectbottom_particle || u > proj.vrectright_particle || v < 0 || u < 0 {
             continue;
         }
@@ -146,7 +140,8 @@ pub(super) fn draw_particle_dots(band: &mut Band, dots: &[ParticleDot]) {
 /// `izi = (int)(zi * 0x8000)`: `D_DrawParticle`'s 1/z as its z-buffer holds
 /// it in id's 16-bit `d_pzbuffer` (the edge renderer's; an empty pixel holds 0).
 fn zbuf_izi(zi: f32) -> i64 {
-    (zi * 32768.0) as i64
+    // The z clip bounds 1/z to 1/8, hence izi to 4096.
+    i64::from((zi * 32768.0) as i32)
 }
 
 /// What `R_ViewChanged` (`r_main.c`) and `D_ViewChanged` (`d_modech.c`)

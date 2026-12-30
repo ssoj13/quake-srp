@@ -68,10 +68,22 @@ impl TextureBatch {
             return false;
         }
         let mut offset = 0;
-        for run in &self.runs {
-            let at = run.y as usize * stride + run.x as usize;
-            let len = run.width as usize;
-            rows[at..at + len].copy_from_slice(&self.output[offset..offset + len]);
+        // Adjacent cached surfaces share a contiguous output range. Copy it
+        // once, also across row boundaries when the destination has no padding.
+        let mut runs = self.runs.as_slice();
+        while let Some((first, tail)) = runs.split_first() {
+            let at = first.y as usize * stride + first.x as usize;
+            let mut end = at + first.width as usize;
+            runs = tail;
+            while let Some((next, tail)) = runs.split_first() {
+                if next.y as usize * stride + next.x as usize != end {
+                    break;
+                }
+                end += next.width as usize;
+                runs = tail;
+            }
+            let len = end - at;
+            rows[at..end].copy_from_slice(&self.output[offset..offset + len]);
             offset += len;
         }
         true

@@ -42,7 +42,7 @@
 #[cfg(not(feature = "std"))]
 use crate::prelude::*;
 
-use alloc::sync::Arc;
+use alloc::{borrow::Cow, sync::Arc};
 #[cfg(feature = "std")]
 use std::fs::File;
 #[cfg(feature = "std")]
@@ -91,6 +91,8 @@ enum Source {
     File(PathBuf),
     /// Whole archive held in memory (tests and small paks).
     Memory(Arc<Vec<u8>>),
+    /// Directly addressable firmware data. No sector or alignment requirements.
+    Static(&'static [u8]),
     Stream(Arc<dyn ReadAt>),
     /// Not an archive: the game directory's loose files, a search path's
     /// directory element (`searchpath_t` with no `pack`). `subdirs` is
@@ -204,6 +206,13 @@ impl Pak {
         Ok(Pak { source: Source::Memory(Arc::new(bytes)), entries, name, dir_crc, next: None })
     }
 
+    /// Mount a memory-mapped archive, such as firmware's `include_bytes!`.
+    /// The demo decoder can retain slices of the recording across frames.
+    pub fn from_static(name: String, bytes: &'static [u8]) -> Result<Self> {
+        let (entries, dir_crc) = Self::decode_directory(bytes)?;
+        Ok(Pak { source: Source::Static(bytes), entries, name, dir_crc, next: None })
+    }
+
     /// Open a PAK file on disk: read the header, seek to the directory, and
     /// decode it, retaining the path for on-demand entry reads.
     ///
@@ -308,6 +317,10 @@ impl Pak {
     /// buffer; for a file-backed archive it opens the file, seeks to
     /// `filepos`, and reads `filelen` bytes.
     pub fn read_entry(&self, e: &PakEntry) -> Result<Vec<u8>> {
+        self.entry_view(e).map(Cow::into_owned)
+    }
+
+    fn entry_view(&self, e: &PakEntry) -> Result<Cow<'static, [u8]>> {
         if e.filepos < 0 {
             return Err(QError::invalid(format!("pak entry {:?} has negative filepos {}", e.name, e.filepos)));
         }
@@ -317,8 +330,9 @@ impl Pak {
         let filepos = e.filepos as usize;
         let filelen = e.filelen as usize;
 
-        let image: &[u8] = match &self.source {
-            Source::Memory(bytes) => bytes,
+        match &self.source {
+            Source::Static(bytes) => Ok(Cow::Borrowed(Reader::new(bytes).slice_at(filepos, filelen)?)),
+            Source::Memory(bytes) => Ok(Cow::Owned(Reader::new(bytes).slice_at(filepos, filelen)?.to_vec())),
             Source::Stream(device) => {
                 device
                     .check_range(filepos as u64, filelen)
@@ -329,7 +343,7 @@ impl Pak {
                 device
                     .read_at(filepos as u64, &mut out)
                     .map_err(|e| QError::invalid(format!("pack entry read: {e:?}")))?;
-                return Ok(out);
+                Ok(Cow::Owned(out))
             }
             #[cfg(feature = "std")]
             Source::File(path) => {
@@ -337,16 +351,11 @@ impl Pak {
                 file.seek(SeekFrom::Start(e.filepos as u64))?;
                 let mut out = vec![0u8; filelen];
                 file.read_exact(&mut out)?;
-                return Ok(out);
+                Ok(Cow::Owned(out))
             }
             #[cfg(feature = "std")]
-            Source::Dir { .. } => {
-                return Err(QError::invalid(format!("{} is a directory, not a pak", self.name)));
-            }
-        };
-        // slice_at bounds-checks filepos + filelen against the buffer.
-        let slice = Reader::new(image).slice_at(filepos, filelen)?;
-        Ok(slice.to_vec())
+            Source::Dir { .. } => Err(QError::invalid(format!("{} is a directory, not a pak", self.name))),
+        }
     }
 
     /// Find a file by name on the search path and read its contents
@@ -356,6 +365,12 @@ impl Pak {
     /// Returns `Ok(None)` when no element has the name, as the C engine
     /// fell through every search path to "can't find".
     pub fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.read_view(name)?.map(Cow::into_owned))
+    }
+
+    /// Borrow firmware entries, preserving search order and the fallback for
+    /// streams or files that need an owned buffer.
+    pub(crate) fn read_view(&self, name: &str) -> Result<Option<Cow<'static, [u8]>>> {
         for element in self.path() {
             if let Some(bytes) = element.read_own(name)? {
                 return Ok(Some(bytes));
@@ -367,7 +382,7 @@ impl Pak {
     /// This element's copy of `name`, if it has one: an archive's entry, or
     /// a directory's loose file (`Sys_FileTime` finding it; a shareware game
     /// skips names below the directory).
-    fn read_own(&self, name: &str) -> Result<Option<Vec<u8>>> {
+    fn read_own(&self, name: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match &self.source {
             #[cfg(feature = "std")]
             Source::Dir { path, subdirs } => {
@@ -375,10 +390,10 @@ impl Pak {
                     return Ok(None);
                 }
                 // A file that cannot be read is one COM_FindFile did not find.
-                Ok(std::fs::read(path.join(name)).ok())
+                Ok(std::fs::read(path.join(name)).ok().map(Cow::Owned))
             }
             _ => match self.find(name) {
-                Some(e) => Ok(Some(self.read_entry(e)?)),
+                Some(e) => Ok(Some(self.entry_view(e)?)),
                 None => Ok(None),
             },
         }
@@ -440,6 +455,22 @@ mod tests {
         assert_eq!(entries[0].filelen, files[0].1.len() as i32);
         assert_eq!(entries[1].filepos, HEADER_SIZE as i32 + files[0].1.len() as i32);
         assert_eq!(entries[1].filelen, files[1].1.len() as i32);
+    }
+
+    #[test]
+    fn static_pack_borrows_checked_unaligned_entries_in_path_order() {
+        let bytes = build_pack(&[("a", b"x"), ("b", b"demo")]).leak();
+        let fallback = Pak::from_bytes("ram".into(), build_pack(&[("b", b"old"), ("c", b"ram")])).unwrap();
+        let pak = Pak::from_static("flash".into(), bytes).unwrap().over(fallback);
+        let Some(Cow::Borrowed(data)) = pak.read_view("b").unwrap() else { panic!("expected mapped bytes") };
+        assert_eq!(data, b"demo");
+        assert_eq!(data.as_ptr(), bytes[HEADER_SIZE + 1..].as_ptr());
+        assert_eq!(pak.read_file("b").unwrap().unwrap(), b"demo");
+        assert_eq!(pak.read_view("c").unwrap().unwrap().as_ref(), b"ram");
+        assert!(pak.read_view("absent").unwrap().is_none());
+        let mut entry = pak.find("a").unwrap().clone();
+        entry.filelen = i32::MAX;
+        assert!(pak.entry_view(&entry).is_err());
     }
 
     #[test]
