@@ -33,6 +33,7 @@
 //! ("Short %d surfaces"), which id's shareware maps do not do at the view
 //! sizes it supports (the counters in [`super::RenderStats`] show the peak).
 
+pub(super) mod offload;
 use super::band::Band;
 use super::light::{LightMap, any_dlight_reaches, face_lightmap_with, mark_dlights, mark_dlights_more};
 use super::raster::PolyGrads;
@@ -1984,12 +1985,11 @@ impl EdgeState {
         }
         let s = self.surfs[surf as usize];
         let edge_u = self.edges[edge as usize].u;
-        // 1/z at the edge, for two brush models in the same leaf
-        let fu = (edge_u.wrapping_sub(0xFFFFF) as f32) as f64 * (1.0 / 1_048_576.0);
-        let fv = self.fv;
-        let zi_at = |t: &Surf| (t.d_ziorigin + fv * t.d_zistepv) as f64 + fu * t.d_zistepu as f64;
-        // `true` when `s` sorts in front of `t`, which has the same key.
+        // Compare 1/z in double precision only for tied brush models.
         let in_front = |t: &Surf| {
+            let fu = (edge_u.wrapping_sub(0xFFFFF) as f32) as f64 * (1.0 / 1_048_576.0);
+            let fv = self.fv;
+            let zi_at = |t: &Surf| (t.d_ziorigin + fv * t.d_zistepv) as f64 + fu * t.d_zistepu as f64;
             let newzi = zi_at(&s);
             let testzi = zi_at(t);
             if newzi * 0.99 >= testzi {
@@ -2374,6 +2374,10 @@ impl WorldDraw<'_> {
         }
     }
 
+    pub(super) fn persp(&self) -> super::raster::PerspSpan {
+        self.persp
+    }
+
     /// `D_DrawSurfaces` and `D_DrawZSpans` for the rows of `band`: the spans
     /// of those rows, each painted as [`EdgeState::build`] decided for its
     /// surface — a block the frame bakes from `bakes` — and their `1/z`.
@@ -2391,9 +2395,21 @@ impl WorldDraw<'_> {
         bakes: &Bakes,
         persp: super::raster::PerspSpan,
     ) -> u64 {
+        self.draw_spans(band, frame, bakes, persp, false)
+    }
+
+    pub(super) fn draw_spans(
+        &self,
+        band: &mut Band,
+        frame: &Frame,
+        bakes: &Bakes,
+        persp: super::raster::PerspSpan,
+        delegated: bool,
+    ) -> u64 {
         let w = self.w as i32;
         let scene = frame.scene;
         let (palette, colormap) = (scene.palette, scene.colormap);
+        let phase = super::warp::turb_phase(scene.time);
         let mut drawn = 0u64;
         for v in band.rows() {
             let (Some(&first), Some(&end)) = (self.rows.get(v), self.rows.get(v + 1)) else { break };
@@ -2414,8 +2430,9 @@ impl WorldDraw<'_> {
                     }
                     Paint::Turb { grads, mt } => {
                         let (tw, th) = (mt.width as usize, mt.height as usize);
-                        span_turb(row, u, v, grads, &mt.pixels, tw, th, &frame.turb, scene.time, persp);
+                        span_turb(row, u, v, grads, &mt.pixels, tw, th, &frame.turb, phase, persp);
                     }
+                    Paint::Cached { job: None, .. } if delegated => {}
                     Paint::Cached { grads, block, job } => {
                         let texels = job.map_or(&block.block[..], |job| bakes.block(job));
                         span_cached(row, u, v, grads, texels, block.bw, block.bh, persp);

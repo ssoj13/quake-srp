@@ -34,8 +34,8 @@ cargo test --locked --lib
 
 In a firmware manifest, set `default-features = false` on `quake-rs`.
 The external ESP32-S3 host targets a board with 8 MiB of PSRAM and 16 MiB
-of flash. It supplies the allocator, frame clock, input and LCD output. The
-embedded engine renders on one thread. For an opaque BSP view,
+of flash. It supplies the allocator, frame clock, input and LCD output.
+The embedded renderer runs on one core by default. For an opaque BSP view,
 `Renderer::render_world_into` can reuse an indexed image without allocating
 a depth buffer.
 
@@ -43,6 +43,21 @@ Use `Pak::from_bytes` for a small archive already in RAM. For a larger pack,
 pass a [`ReadAt`](crates/quake-storage/src/lib.rs) source to
 [`Pak::from_reader`](src/pak.rs). The engine reads the directory in 512-byte
 chunks, keeps the index in memory and loads entries when requested.
+
+### Render cached surfaces on a second core
+
+Call [`Renderer::set_texture_worker(Some(dispatch))`](src/render/mod.rs)
+to enable a host worker. Pass `None` to disable it. A single view must fit
+the output buffer, with profiling and x-ray capture off. The renderer
+batches at least 2,048 pixels from opaque spans with ready surface cache
+entries. Smaller batches stay local.
+
+The dispatcher owns the [`TextureBatch`](src/render/edge/offload.rs), which
+shares immutable, prelit textures and has its own output buffer. Run
+`batch.render(poll)` on the worker while calling the supplied local callback
+once on the caller's core. The caller keeps the BSP, depth buffer and final
+image, prepares entities and draws the other surfaces. Return the same
+completed batch for compositing and reuse, or `None` for a local redraw.
 
 ### Stream a recording
 

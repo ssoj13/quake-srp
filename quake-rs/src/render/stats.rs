@@ -300,6 +300,10 @@ pub(super) struct Profiler {
 }
 
 impl Profiler {
+    pub(super) fn active(&self) -> bool {
+        self.stats.is_some()
+    }
+
     /// Turn profiling on with every counter at zero.
     pub(super) fn begin(&mut self) {
         self.stats = Some(Default::default());

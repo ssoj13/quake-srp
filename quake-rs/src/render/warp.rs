@@ -555,7 +555,7 @@ mod tests {
             let mut img = Image::new(w, h, 0);
             for y in 0..h {
                 let row = &mut img.pixels[y * w..(y + 1) * w];
-                span_turb(row, 0, y, &g, &pixels, 64, 64, &turb, time, PerspSpan::Exact);
+                span_turb(row, 0, y, &g, &pixels, 64, 64, &turb, turb_phase(time), PerspSpan::Exact);
             }
             img
         };

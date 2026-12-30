@@ -49,6 +49,7 @@ use warp::TurbTable;
 mod alias;
 mod band;
 mod edge;
+pub use edge::offload::{TextureBatch, TextureWorker};
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod light;
@@ -1006,6 +1007,8 @@ impl<'s, 'a> Frame<'s, 'a> {
 /// lighting) than the one begun starts a new map itself, so a forgotten
 /// `begin_map` costs a cold cache, never a wrong pixel.
 pub struct Renderer {
+    texture_worker: Option<TextureWorker>,
+    texture_batch: Option<TextureBatch>,
     /// The shape of the world [`Renderer::begin_map`] was called for.
     map: Option<MapShape>,
     /// The edge renderer's state (`r_bsp.c`, `r_draw.c`, `r_edge.c`).
@@ -1064,9 +1067,20 @@ impl Default for Renderer {
 }
 
 impl Renderer {
+    /// Offload cached spans of a single view. The caller retains the BSP,
+    /// depth buffer, model preparation, uncached materials and final image.
+    pub fn set_texture_worker(&mut self, worker: Option<TextureWorker>) {
+        self.texture_worker = worker;
+        if worker.is_none() {
+            self.texture_batch = None;
+        }
+    }
+
     /// A renderer with no map begun and the profiler off.
     pub fn new() -> Renderer {
         Renderer {
+            texture_worker: None,
+            texture_batch: None,
             map: None,
             edge: edge::EdgeState::new(),
             surfaces: surf::SurfaceCaches::default(),
@@ -1367,6 +1381,42 @@ impl Renderer {
             {
                 self.edge.xray_capture(&world, x);
                 x.spans.clear();
+            }
+            if let Some(worker) = self.texture_worker.filter(|_| {
+                views.len() == 1
+                    && self.xray.is_none()
+                    && !self.prof.active()
+                    && view.x + w <= stride
+                    && (view.y + h) * stride <= rows.len()
+            }) {
+                if let Some(batch) = world.batch(&mut self.texture_batch) {
+                    let bakes = surf::Bakes::new(jobs);
+                    let pixels = &mut rows[view.y * stride..(view.y + h) * stride];
+                    let mut entities = None;
+                    let mut result = worker(batch, &mut || {
+                        if entities.is_none() {
+                            entities = Some(Entities::prepare(&frame, &mut self.prof));
+                            let mut band = band::Band::placed(w, pixels, stride, view.x, mine);
+                            world.draw_spans(&mut band, &frame, &bakes, world.persp(), true);
+                        }
+                    });
+                    let ok = entities.is_some()
+                        && result.as_ref().is_some_and(|b| b.composite(&mut pixels[view.x..], stride));
+                    if let Some(batch) = result.as_mut() {
+                        batch.recycle();
+                    }
+                    self.texture_batch = result;
+                    let mut band = band::Band::placed(w, pixels, stride, view.x, mine);
+                    if !ok {
+                        world.draw_band(&mut band, &frame, &bakes);
+                    }
+                    entities
+                        .unwrap_or_else(|| Entities::prepare(&frame, &mut self.prof))
+                        .draw(&mut band, &mut self.prof);
+                    self.surfaces.baked(&bakes.finish());
+                    self.edge.recycle(world);
+                    return;
+                }
             }
             let t_entities = self.prof.now();
             let entities = Entities::prepare(&frame, &mut self.prof);
@@ -2498,35 +2548,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_warm_renderer_draws_what_a_cold_one_draws() {
-        // Everything a renderer keeps between frames is a cache of what the
-        // frame would compute anyway: the second frame of a renderer, and a
-        // frame after another map, are the first frame of a new one.
-        let bsp = fixtures::lightmapped_demo_room(100, 200);
-        let cam = Camera::looking_at([-200.0, -200.0, 40.0], [0.0; 3], 90.0);
-        let pal = fixtures::ramp_palette();
-        let cm: Vec<u8> = (0..light::COLORMAP_LEN).map(|i| (i % 256 + 3 * (i / 256)) as u8).collect();
-        let mut styles = NEUTRAL_LIGHTSTYLE_SCALES;
-        styles[1] = 0.5;
-        let scene = Scene { colormap: Some(&cm), light_styles: &styles, ..Scene::new(&bsp, cam, 160, 120, &pal) };
-        let cold = Renderer::new().render(&scene);
-        let mut r = Renderer::new();
-        r.render(&scene);
-        assert_eq!(r.render(&scene).pixels, cold.pixels, "the second frame");
-        let other = demo_room();
-        r.render(&Scene::new(&other, cam, 160, 120, &pal));
-        assert_eq!(r.render(&scene).pixels, cold.pixels, "after another map");
-    }
-
-    /// `RenderOptions::persp_span` reaches the walls: the lit, textured room
-    /// seen along a wall at a grazing angle is id's frame at 16 (the
-    /// options' default), and at 8 and 4 nearer exact perspective's, by
-    /// fewer pixels at each step. (A frame's differing pixels are not the
-    /// error's size — `raster`'s tests measure that — but how many pixels it
-    /// carries over a texel's edge.)
-    #[test]
-    fn the_perspective_span_draws_the_walls_from_ids_to_exact() {
+    fn textured_room() -> Bsp {
         let mut bsp = fixtures::lightmapped_demo_room(100, 200);
         // Each face's texture on its own plane's axes (demo_room's s and t
         // are world x and y, which leave a wall's texture one line smeared),
@@ -2556,6 +2578,74 @@ mod tests {
                 })
             })
             .collect();
+        bsp
+    }
+
+    #[test]
+    fn cached_wall_worker_preserves_color_and_depth_on_success_and_loss() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn dispatch(mut batch: TextureBatch, local: &mut dyn FnMut()) -> Option<TextureBatch> {
+            assert!(batch.pixel_count() >= 2048);
+            let index = CALLS.fetch_add(1, Ordering::Relaxed);
+            if index == 2 {
+                // The APP CPU did not accept the request.
+                return Some(batch);
+            }
+            local();
+            if index == 1 {
+                return None;
+            }
+            batch.render(|| {});
+            Some(batch)
+        }
+
+        let bsp = textured_room();
+        let cam = Camera::looking_at([-201.3, -219.7, 41.1], [200.0, -233.3, 27.9], 90.0);
+        let pal = fixtures::ramp_palette();
+        let cm: Vec<u8> = (0..light::COLORMAP_LEN).map(|i| (i % 256 + 3 * (i / 256)) as u8).collect();
+        let scene = Scene { colormap: Some(&cm), ..Scene::new(&bsp, cam, 160, 120, &pal) };
+        let mut serial = Renderer::new();
+        let mut dual = Renderer::new();
+        dual.set_texture_worker(Some(dispatch));
+        for _ in 0..5 {
+            assert_eq!(dual.render(&scene), serial.render(&scene));
+            assert_eq!(dual.zbuf, serial.zbuf);
+        }
+        assert!(CALLS.load(Ordering::Relaxed) >= 4);
+    }
+
+    #[test]
+    fn a_warm_renderer_draws_what_a_cold_one_draws() {
+        // Everything a renderer keeps between frames is a cache of what the
+        // frame would compute anyway: the second frame of a renderer, and a
+        // frame after another map, are the first frame of a new one.
+        let bsp = fixtures::lightmapped_demo_room(100, 200);
+        let cam = Camera::looking_at([-200.0, -200.0, 40.0], [0.0; 3], 90.0);
+        let pal = fixtures::ramp_palette();
+        let cm: Vec<u8> = (0..light::COLORMAP_LEN).map(|i| (i % 256 + 3 * (i / 256)) as u8).collect();
+        let mut styles = NEUTRAL_LIGHTSTYLE_SCALES;
+        styles[1] = 0.5;
+        let scene = Scene { colormap: Some(&cm), light_styles: &styles, ..Scene::new(&bsp, cam, 160, 120, &pal) };
+        let cold = Renderer::new().render(&scene);
+        let mut r = Renderer::new();
+        r.render(&scene);
+        assert_eq!(r.render(&scene).pixels, cold.pixels, "the second frame");
+        let other = demo_room();
+        r.render(&Scene::new(&other, cam, 160, 120, &pal));
+        assert_eq!(r.render(&scene).pixels, cold.pixels, "after another map");
+    }
+
+    /// `RenderOptions::persp_span` reaches the walls: the lit, textured room
+    /// seen along a wall at a grazing angle is id's frame at 16 (the
+    /// options' default), and at 8 and 4 nearer exact perspective's, by
+    /// fewer pixels at each step. (A frame's differing pixels are not the
+    /// error's size — `raster`'s tests measure that — but how many pixels it
+    /// carries over a texel's edge.)
+    #[test]
+    fn the_perspective_span_draws_the_walls_from_ids_to_exact() {
+        let bsp = textured_room();
         let cam = Camera::looking_at([-201.3, -219.7, 41.1], [200.0, -233.3, 27.9], 90.0);
         let pal = fixtures::ramp_palette();
         let cm: Vec<u8> = (0..light::COLORMAP_LEN).map(|i| (i % 256) as u8).collect();

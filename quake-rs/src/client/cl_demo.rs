@@ -109,9 +109,17 @@ impl StreamingDemo {
         let bytes = pak.read_file(name).ok()??;
         let mut decoder = crate::demo::DemoDecoder::new(&bytes).ok()?;
         let first = decoder.next(&bytes).ok()??;
-        let demo = decoder.metadata(vec![first]);
+        // The first tick normally appends a current message and a lookahead.
+        let mut frames = Vec::with_capacity(4);
+        frames.push(first);
+        let demo = decoder.take_metadata(frames);
         let play = prepare_demo(pak, demo, sound)?;
         Some(Self { bytes, decoder, play, eof: false })
+    }
+
+    /// Configure the current map's software rasterizer.
+    pub fn renderer_mut(&mut self) -> &mut render::Renderer {
+        &mut self.play.renderer
     }
 
     pub fn playback(&self) -> &DemoPlay {
@@ -128,6 +136,9 @@ impl StreamingDemo {
         let d = &mut self.play;
         let discard = d.idx.saturating_sub(1);
         if discard > 0 {
+            for frame in &mut d.demo.frames[..discard] {
+                self.decoder.recycle(frame);
+            }
             d.demo.frames.drain(..discard);
             d.idx -= discard;
             d.last_spawned_idx = d.last_spawned_idx.map(|i| i - discard);
@@ -768,6 +779,7 @@ fn cl_relink_entities(d: &mut DemoPlay, frac: f32, first_read: usize, lerpmove: 
     let bobjrotate = crate::math::anglemod((100.0 * d.time) as f32);
     let smooth = lerpmove == LerpMove::Smooth;
     v.entities.clear();
+    v.entities.reserve(f.entities.len() + usize::from(d.draw_player && f.view_entity.is_some()));
     for e in &f.entities {
         let mut drawn = *e;
         if smooth && e.step && e.num >= 0 {

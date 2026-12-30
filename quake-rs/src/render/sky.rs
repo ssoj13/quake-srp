@@ -150,9 +150,9 @@ pub(super) fn sky_time(time: f64) -> f32 {
 /// stored to float; `VectorNormalize` multiplies by `1/length`).
 #[inline]
 fn sky_uv_to_st(u: i32, v: i32, sky: &SkyView) -> (i32, i32) {
-    let longest = if sky.longest > 0.0 { sky.longest as f64 } else { 1.0 };
-    let wu = (8192.0 * (u - sky.half_w) as f64 / longest) as f32;
-    let wv = (8192.0 * (sky.half_h - v) as f64 / longest) as f32;
+    let longest = if sky.longest > 0.0 { sky.longest } else { 1.0 };
+    let wu = sky_offset(u - sky.half_w, longest);
+    let wv = sky_offset(sky.half_h - v, longest);
     let (f, r, up) = (sky.forward, sky.right, sky.up);
     let mut end = [
         4096.0 * f[0] + wu * r[0] + wv * up[0],
@@ -172,6 +172,17 @@ fn sky_uv_to_st(u: i32, v: i32, sky: &SkyView) -> (i32, i32) {
     let s = ((sky.scroll + DOME * end[0]) * 65536.0) as i32;
     let t = ((sky.scroll + DOME * end[1]) * 65536.0) as i32;
     (s, t)
+}
+
+// Normal screen offsets and their 8192× products fit exactly in f32.
+// Use a single native division, keeping the wide path for huge offsets.
+#[inline]
+fn sky_offset(delta: i32, longest: f32) -> f32 {
+    if delta.unsigned_abs() <= 1 << 24 {
+        (8192.0 * delta as f32) / longest
+    } else {
+        (8192.0 * f64::from(delta) / f64::from(longest)) as f32
+    }
 }
 
 /// One sky texel for the 16.16 sky coordinates `(s,t)`, porting what
@@ -316,6 +327,16 @@ mod tests {
     use super::*;
     use crate::math::{cross, normalize};
     use crate::render::fixtures::synthetic_sky_pixels;
+
+    #[test]
+    fn dome_offsets_match_the_double_projection() {
+        for scale in [1.0f32, 127.25, 160.0, 320.0, 512.75, 1920.0] {
+            for delta in (-1920..=1920).chain([i32::MIN, i32::MAX]) {
+                let expected = (8192.0 * f64::from(delta) / f64::from(scale)) as f32;
+                assert_eq!(sky_offset(delta, scale).to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn sky_sampler_renders_nonbackground_and_animates() {

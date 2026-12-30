@@ -10,7 +10,7 @@
 //! renderer's ([`super::render_bsp`]).
 
 use super::light::{COLORMAP_LEN, LightMap, colormap_row};
-use super::warp::{TURB_COORD_MASK, TurbTable, turb_phase};
+use super::warp::{TURB_COORD_MASK, TurbTable};
 use super::{Image, Palette, nearest_index};
 use crate::math::{Vec3, dot};
 #[cfg(not(feature = "std"))]
@@ -1401,7 +1401,7 @@ fn wrap_texel(v: i32, n: usize) -> usize {
 }
 
 /// A liquid's texture, as `D_DrawTurbulent8Span` reads it: `tw x th` texels
-/// (64x64 in id's data), at the table phase of the frame ([`turb_phase`]).
+/// (64x64 in id's data), at the table phase of the frame ([`super::warp::turb_phase`]).
 #[derive(Clone, Copy)]
 struct Liquid<'a> {
     pixels: &'a [u8],
@@ -1533,7 +1533,7 @@ pub(super) fn span_cached(
 
 /// `Turbulent8` ([`turb_span`]) at 16 (id's), 64, 32, 8 or 4, or the warp at the
 /// exact perspective texel of every pixel ([`turb_exact`]), over one span of
-/// a liquid surface from pixel `(u, v)`, at `cl.time` `time`.
+/// a liquid surface from pixel `(u, v)`, at the frame’s turbulence `phase`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn span_turb(
     crow: &mut [u8],
@@ -1544,13 +1544,13 @@ pub(super) fn span_turb(
     tw: usize,
     th: usize,
     turb: &TurbTable,
-    time: f64,
+    phase: usize,
     persp: PerspSpan,
 ) {
     if tw == 0 || th == 0 || pixels.len() < tw * th {
         return;
     }
-    let liquid = Liquid { pixels, tw, th, turb, phase: turb_phase(time) };
+    let liquid = Liquid { pixels, tw, th, turb, phase };
     match persp {
         PerspSpan::Spans64 => turb_span::<64>(crow, u, v, g, &liquid),
         PerspSpan::Spans32 => turb_span::<32>(crow, u, v, g, &liquid),
@@ -1768,7 +1768,7 @@ mod tests {
         let g = PolyGrads::from_vertices(&[v0, v1, v2]).expect("triangle");
         let g = SurfGrads::from_poly(&g, [-8192.0; 2], 16384, 16384);
         for persp in PerspSpan::ALL {
-            let img = id_spans(w, h, 0, |row, u, v| span_turb(row, u, v, &g, &pixels, 64, 64, &turb, 0.0, persp));
+            let img = id_spans(w, h, 0, |row, u, v| span_turb(row, u, v, &g, &pixels, 64, 64, &turb, 0, persp));
             assert!(img.pixels.iter().all(|&p| p == TEXEL), "turb stores the raw texel ({persp:?})");
         }
     }
@@ -2699,7 +2699,7 @@ mod tests {
                 ..g
             };
             let time = r.range(0.0, 100.0);
-            let phase = turb_phase(time);
+            let phase = super::super::warp::turb_phase(time);
             for (persp, n) in [
                 (PerspSpan::Spans4, 4),
                 (PerspSpan::Spans8, 8),
@@ -2707,7 +2707,7 @@ mod tests {
                 (PerspSpan::Spans32, 32),
                 (PerspSpan::Spans64, 64),
             ] {
-                span_turb(&mut port, u, v, &liquid_g, &liquid, 64, 64, &turb, time, persp);
+                span_turb(&mut port, u, v, &liquid_g, &liquid, 64, 64, &turb, phase, persp);
                 turbulent8_as_written(n, &mut c, u, v, &liquid_g, &liquid, &turb, phase);
                 assert_eq!(port, c, "Turbulent8 at {n}, {len} pixels from {at:?}, {liquid_g:?}");
             }

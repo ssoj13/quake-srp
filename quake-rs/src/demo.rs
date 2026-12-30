@@ -919,7 +919,7 @@ fn parse_demo_with(bytes: &[u8]) -> Result<(Demo, bool)> {
         frames.push(frame);
     }
     let disconnected = frames.last().is_some_and(|frame| frame.disconnect);
-    Ok((decoder.metadata(frames), disconnected))
+    Ok((decoder.take_metadata(frames), disconnected))
 }
 
 /// Persistent network state shared by full-file and streaming playback.
@@ -929,6 +929,7 @@ pub(crate) struct DemoDecoder {
     pos: usize,
     started: bool,
     finished: bool,
+    recycled: Vec<Vec<EntSnapshot>>,
 }
 
 impl DemoDecoder {
@@ -940,21 +941,62 @@ impl DemoDecoder {
             return Err(QError::invalid("demo: missing CD-track header newline"));
         };
         let forcetrack = parse_forcetrack(&bytes[..newline]);
-        Ok(Self { cl: ClientState::new(), forcetrack, pos: newline + 1, started: false, finished: false })
+        Ok(Self {
+            cl: ClientState::new(),
+            forcetrack,
+            pos: newline + 1,
+            started: false,
+            finished: false,
+            recycled: Vec::new(),
+        })
     }
 
-    pub(crate) fn metadata(&self, frames: Vec<DemoFrame>) -> Demo {
-        let cl = &self.cl;
+    /// Transfer signon data once. Only sound indices are resolved again as
+    /// subsequent messages arrive, so streaming still needs the sound names.
+    pub(crate) fn take_metadata(&mut self, frames: Vec<DemoFrame>) -> Demo {
+        let cl = &mut self.cl;
         Demo {
             viewentity: cl.viewentity,
-            level_name: cl.level_name.clone(),
-            model_precache: cl.model_precache.clone(),
-            sound_precache: cl.sound_precache.clone(),
-            static_sounds: cl.static_sounds.clone(),
+            level_name: core::mem::take(&mut cl.level_name),
+            model_precache: core::mem::take(&mut cl.model_precache),
+            sound_precache: if self.finished {
+                core::mem::take(&mut cl.sound_precache)
+            } else {
+                cl.sound_precache.clone()
+            },
+            static_sounds: core::mem::take(&mut cl.static_sounds),
             forcetrack: self.forcetrack,
             cdtrack: cl.signon_cdtrack,
             frames,
         }
+    }
+
+    /// Take back storage only from messages leaving the playback window.
+    /// An entity list is needed for each message, including equal timestamps.
+    pub(crate) fn recycle(&mut self, frame: &mut DemoFrame) {
+        if self.finished {
+            return;
+        }
+        if frame.entities.capacity() != 0 {
+            frame.entities.clear();
+            self.recycled.push(core::mem::take(&mut frame.entities));
+        }
+        // Events are sparse. Keep at most one empty buffer per event type.
+        fn reuse<T>(pending: &mut Vec<T>, old: &mut Vec<T>) {
+            if pending.is_empty() && pending.capacity() < old.capacity() {
+                old.clear();
+                core::mem::swap(pending, old);
+            }
+        }
+        let cl = &mut self.cl;
+        reuse(&mut cl.pending_particles, &mut frame.particles);
+        reuse(&mut cl.pending_tents, &mut frame.temp_entities);
+        reuse(&mut cl.pending_sounds, &mut frame.sounds);
+        reuse(&mut cl.pending_stops, &mut frame.stop_sounds);
+        reuse(&mut cl.pending_damage, &mut frame.damage);
+        reuse(&mut cl.pending_prints, &mut frame.prints);
+        reuse(&mut cl.pending_centerprints, &mut frame.centerprints);
+        reuse(&mut cl.pending_stufftext, &mut frame.stufftext);
     }
 
     pub(crate) fn next(&mut self, bytes: &[u8]) -> Result<Option<DemoFrame>> {
@@ -1024,7 +1066,7 @@ impl DemoDecoder {
             // collecting from empty.
             if cl.have_serverinfo && cl.signon_complete {
                 self.started = true;
-                let mut frame = snapshot(cl);
+                let mut frame = snapshot(cl, self.recycled.pop().unwrap_or_default());
                 frame.disconnect = matches!(flow, ParseFlow::Stop);
                 self.finished = frame.disconnect;
                 self.pos = pos;
@@ -1073,7 +1115,7 @@ impl DemoDecoder {
 /// since the last snapshot are *moved* out of the client state into the frame
 /// (leaving the pending lists empty), so each [`DemoFrame`] owns exactly the
 /// effects of its own message block and the next block starts fresh.
-fn snapshot(cl: &mut ClientState) -> DemoFrame {
+fn snapshot(cl: &mut ClientState, mut entities: Vec<EntSnapshot>) -> DemoFrame {
     // --- Camera: the view entity (cl_entities[cl.viewentity]) is relinked
     // like any other entity; the eye is its origin raised by the view height.
     let (view_entity_origin, view_prev_origin, view_forcelink) = cl
@@ -1092,7 +1134,7 @@ fn snapshot(cl: &mut ClientState) -> DemoFrame {
         .filter(|ve| ve.active && ve.modelindex > 0 && ve.msgtime == cl.mtime[0])
         .map_or(0, |ve| ve.effects);
 
-    let mut entities: Vec<EntSnapshot> = Vec::new();
+    debug_assert!(entities.is_empty());
     let mut view_entity = None;
     for (i, e) in cl.entities.iter().enumerate() {
         // CL_RelinkEntities: empty slots (no model) are skipped, and any entity
@@ -1523,9 +1565,7 @@ fn parse_update(cl: &mut ClientState, r: &mut NetReader, mut bits: i32) -> Resul
     }
     let idx = cl.entity_num(num as usize).ok_or_else(|| QError::invalid("entity update: entity number too large"))?;
 
-    // Work on a copy of the entity, then store it back. (Borrow-checker
-    // friendly and avoids holding a &mut across NetReader calls.)
-    let mut ent = cl.entities[idx];
+    let ent = &mut cl.entities[idx];
 
     // CL_ParseUpdate: forcelink is set when this entity had no update in the
     // *previous* message (its msgtime is stale relative to mtime[1]) — there is
@@ -1589,7 +1629,6 @@ fn parse_update(cl: &mut ClientState, r: &mut NetReader, mut bits: i32) -> Resul
     ent.nolerp = bits & U_NOLERP != 0;
     ent.forcelink = forcelink || ent.nolerp;
 
-    cl.entities[idx] = ent;
     Ok(())
 }
 
@@ -2510,6 +2549,37 @@ mod tests {
         push_block(&mut file, a0, &b1);
         push_block(&mut file, a1, &b2);
         file
+    }
+
+    #[test]
+    fn recycling_keeps_history_without_stale_entities_or_prints() {
+        let file = two_block_demo(
+            1.4,
+            [0.0; 3],
+            |b| {
+                w_baseline(b, 2, 5);
+                w_baseline(b, 3, 6);
+                w_update(b, 2, [8.0, 0.0, 0.0], 0.0, 0);
+                w_update(b, 3, [9.0, 0.0, 0.0], 0.0, 0);
+                w_byte(b, SVC_PRINT);
+                w_string(b, "only once");
+            },
+            1.5,
+            [0.0; 3],
+            |b| w_update(b, 2, [12.0, 0.0, 0.0], 0.0, 0),
+        );
+        let mut decoder = DemoDecoder::new(&file).unwrap();
+        let mut first = decoder.next(&file).unwrap().unwrap();
+        assert_eq!(first.entities.len(), 2);
+        assert_eq!(first.prints, ["only once"]);
+        let storage = first.entities.as_ptr();
+        decoder.recycle(&mut first);
+        let next = decoder.next(&file).unwrap().unwrap();
+        assert_eq!(next.entities.as_ptr(), storage);
+        assert_eq!(next.entities.len(), 1);
+        assert_eq!(next.entities[0].prev_origin[0], 8.0);
+        assert_eq!(next.entities[0].origin[0], 12.0);
+        assert!(next.prints.is_empty());
     }
 
     #[test]

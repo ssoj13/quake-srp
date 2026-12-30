@@ -6,7 +6,7 @@
 
 use super::alias::{ALIAS_ONSEAM, AliasSetup, FinalVert};
 use super::band::Band;
-use crate::math::c_ftoi;
+use super::raster::c_ftoi;
 #[cfg(not(feature = "std"))]
 use crate::prelude::*;
 
@@ -44,7 +44,20 @@ const POLY_EDGETABLES: [(usize, [usize; 3], usize, [usize; 3]); 12] = [
 ];
 
 /// `FloorDivMod` (mathlib.c) for the long edges `adivtab` does not cover.
-fn floor_div_mod(numer: f64, denom: f64) -> (i32, i32) {
+#[inline]
+fn floor_div_mod(numer: i32, denom: i32) -> (i32, i32) {
+    if denom <= 0 {
+        return (0, 0);
+    }
+    // The inputs are screen-space integers. One quotient suffices for
+    // Bresenham's step and nonnegative remainder, including a leftward edge.
+    let q = numer / denom;
+    let r = numer - q * denom;
+    if r < 0 { (q - 1, r + denom) } else { (q, r) }
+}
+
+#[cfg(test)]
+fn reference_floor_div_mod(numer: f64, denom: f64) -> (i32, i32) {
     if denom <= 0.0 {
         return (0, 0); // the C Sys_Errors; a zero-height edge draws nothing
     }
@@ -323,7 +336,7 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
             self.ubasestep = q;
             self.erroradjustup = r;
         } else {
-            let (q, r) = floor_div_mod(tm as f64, tn as f64);
+            let (q, r) = floor_div_mod(tm, tn);
             self.ubasestep = q;
             self.erroradjustup = r;
         }
@@ -357,17 +370,17 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
         };
         // ceil() for light so positive steps are exaggerated, negative diminished
         let (lx, ly) = step(4);
-        self.r_lstepx = c_ftoi(f64::from(lx).ceil());
-        self.r_lstepy = c_ftoi(f64::from(ly).ceil());
+        self.r_lstepx = c_ftoi(lx.ceil());
+        self.r_lstepy = c_ftoi(ly.ceil());
         let (sx, sy) = step(2);
-        self.r_sstepx = c_ftoi(sx.into());
-        self.r_sstepy = c_ftoi(sy.into());
+        self.r_sstepx = c_ftoi(sx);
+        self.r_sstepy = c_ftoi(sy);
         let (tx, ty) = step(3);
-        self.r_tstepx = c_ftoi(tx.into());
-        self.r_tstepy = c_ftoi(ty.into());
+        self.r_tstepx = c_ftoi(tx);
+        self.r_tstepy = c_ftoi(ty);
         let (zx, zy) = step(5);
-        self.r_zistepx = c_ftoi(zx.into());
-        self.r_zistepy = c_ftoi(zy.into());
+        self.r_zistepx = c_ftoi(zx);
+        self.r_zistepy = c_ftoi(zy);
         self.a_sstepxfrac = self.r_sstepx & 0xFFFF;
         self.a_tstepxfrac = self.r_tstepx & 0xFFFF;
         // int arithmetic in the C: wraps like it
@@ -754,9 +767,23 @@ static ADIVTAB: [(i32, i32); 1024] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::c_ftoi;
     use crate::render::Image;
     use crate::render::alias::ALIAS_ZISCALE;
     use crate::render::light::{COLORMAP_LEN, COLORMAP_ROWS};
+
+    #[test]
+    fn long_edges_and_model_steps_match_the_double_reference() {
+        for height in [1, 2, 7, 16, 17, 31, 65, 200, 320, 719, 1080] {
+            for width in -640..=640 {
+                assert_eq!(floor_div_mod(width, height), reference_floor_div_mod(width as f64, height as f64));
+            }
+        }
+        for x in [-3e9f32, -2.1, -1.0, 0.0, 0.6, 1.5, 2147483520., 3e9, f32::NAN] {
+            assert_eq!(super::c_ftoi(x.ceil()), c_ftoi(f64::from(x).ceil()));
+            assert_eq!(super::c_ftoi(x), c_ftoi(f64::from(x)));
+        }
+    }
 
     // -- Alias models: R_AliasSetupLighting + D_PolysetDraw --
 
@@ -767,7 +794,7 @@ mod tests {
         for tm in -15..=16 {
             for tn in 1..=16 {
                 let t = ADIVTAB[(((tm + 15) << 5) + (tn + 15)) as usize];
-                assert_eq!(t, floor_div_mod(tm as f64, tn as f64), "{tm}/{tn}");
+                assert_eq!(t, floor_div_mod(tm, tn), "{tm}/{tn}");
             }
         }
     }

@@ -318,17 +318,17 @@ fn concat_transforms(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
     o
 }
 
+/// One transform for both the bounding-box test and the visible pose.
+struct AliasTransform {
+    matrix: [[f32; 4]; 3],
+    axes: [Vec3; 3],
+    trivial_accept: i32,
+}
+
 /// `R_AliasSetUpTransform` (r_alias.c): model bytes -> view space (x right,
 /// y down, z forward) in one 3x4 matrix, `viewmatrix * t2matrix * tmatrix`.
-/// With `trivial_accept` the rows are pre-scaled for the unclipped projection
-/// (x and y to screen units, all three by 2^-31 so 1/z comes out scaled).
-/// Returns the matrix and the entity's `alias_forward/right/up`.
-fn alias_setup_transform(
-    view: &AliasView,
-    header: &crate::mdl::MdlHeader,
-    ent: &AliasEntity,
-    trivial_accept: i32,
-) -> ([[f32; 4]; 3], [Vec3; 3]) {
+fn alias_setup_transform(view: &AliasView, ent: &AliasEntity) -> AliasTransform {
+    let header = &ent.mdl.header;
     let angles = [-ent.angles[0], ent.angles[1], ent.angles[2]];
     let (fwd, right, up) = crate::math::angle_vectors_f32(angles);
     let mut tmatrix = [[0.0f32; 4]; 3];
@@ -350,16 +350,7 @@ fn alias_setup_transform(
         [-view.vup[0], -view.vup[1], -view.vup[2], 0.0],
         [view.vpn[0], view.vpn[1], view.vpn[2], 0.0],
     ];
-    let mut m = concat_transforms(&viewmatrix, &rotation);
-    if trivial_accept != 0 {
-        let k = 1.0 / ALIAS_ZISCALE;
-        for (row, scale) in m.iter_mut().zip([view.xscale as f64 * k, view.yscale as f64 * k, k]) {
-            for e in row.iter_mut() {
-                *e = (*e as f64 * scale) as f32;
-            }
-        }
-    }
-    (m, [fwd, right, up])
+    AliasTransform { matrix: concat_transforms(&viewmatrix, &rotation), axes: [fwd, right, up], trivial_accept: 0 }
 }
 
 /// `R_AliasTransformVector` / the transform half of `R_AliasTransformFinalVert`.
@@ -387,9 +378,8 @@ fn alias_frame_bbox(mdl: &crate::mdl::Mdl, frame: usize) -> Option<([u8; 3], [u8
 /// side of the view, else return `trivial_accept`: 1 when no corner needs any
 /// clipping, | 2 when also farther than `r_aliastransition + size*r_resfudge`
 /// (drawn by recursive subdivision), 0 when triangles may need clipping.
-fn alias_check_bbox(view: &AliasView, ent: &AliasEntity) -> Option<i32> {
+fn alias_check_bbox(view: &AliasView, ent: &AliasEntity, m: &[[f32; 4]; 3]) -> Option<i32> {
     let header = &ent.mdl.header;
-    let (m, _) = alias_setup_transform(view, header, ent, 0);
     let (lo, hi) = alias_frame_bbox(ent.mdl, ent.frame)?;
     let (lo, hi) = (lo.map(f32::from), hi.map(f32::from));
     // basepts: x from min for 0..3 and max for 4..7; y and z as the C lists them.
@@ -402,7 +392,7 @@ fn alias_check_bbox(view: &AliasView, ent: &AliasEntity) -> Option<i32> {
     let mut zfullyclipped = true;
     let mut minz: i32 = 9999;
     for i in 0..8 {
-        aux[i] = alias_transform_point(&m, [xs[i], ys[i], zs[i]]);
+        aux[i] = alias_transform_point(m, [xs[i], ys[i], zs[i]]);
         if aux[i][2] < ALIAS_Z_CLIP_PLANE {
             zflag[i] = true;
             zclipped = true;
@@ -674,7 +664,7 @@ impl AliasDraw<'_> {
 fn alias_prepare<'a>(
     view: &AliasView,
     ent: &AliasEntity<'a>,
-    trivial_accept: i32,
+    placement: AliasTransform,
     light: (i32, i32),
     viewmodel: bool,
     time: f32,
@@ -685,7 +675,17 @@ fn alias_prepare<'a>(
     // R_AliasSetupSkin: the entity's skin (a skin group animates by time).
     let skin = mdl_skin(mdl, ent.skinnum, time);
     let skinwidth = skin.as_ref().map_or(header.skinwidth.max(0), |s| s.width as i32);
-    let (transform, axes) = alias_setup_transform(view, header, ent, trivial_accept);
+    let AliasTransform { matrix: mut transform, axes, trivial_accept } = placement;
+    if trivial_accept != 0 {
+        // Only now scale the matrix used for the unprojected bbox test.
+        // Multiplying projection scales by 2^-31 is exact for normal scales.
+        let k = 1.0 / ALIAS_ZISCALE as f32;
+        for (row, scale) in transform.iter_mut().zip([view.xscale * k, view.yscale * k, k]) {
+            for e in row.iter_mut() {
+                *e *= scale;
+            }
+        }
+    }
     let (r_ambientlight, r_shadelight, plightvec) = alias_setup_lighting(light.0, light.1, &axes);
     // R_AliasSetupFrame
     let verts = mdl_frame_verts(mdl, ent.frame, time)?;
@@ -954,7 +954,8 @@ pub(super) fn prepare_alias_model<'a>(
         color: inst.color,
     };
     prof.add(|s| s.alias_models += 1);
-    let trivial_accept = alias_check_bbox(&view, &ent)?;
+    let mut placement = alias_setup_transform(&view, &ent);
+    placement.trivial_accept = alias_check_bbox(&view, &ent, &placement.matrix)?;
     prof.add(|s| {
         s.alias_accepted += 1;
         s.alias_tris += inst.mdl.header.numtris.max(0) as u64;
@@ -963,7 +964,7 @@ pub(super) fn prepare_alias_model<'a>(
     // R_AliasSetupSkin / R_AliasSetupFrame: `time = cl.time + syncbase`, a
     // double sum stored to a float.
     let time = (scene.time + f64::from(inst.syncbase)) as f32;
-    alias_prepare(&view, &ent, trivial_accept, light, false, time, scene.colormap)
+    alias_prepare(&view, &ent, placement, light, false, time, scene.colormap)
 }
 
 /// `r_avertexnormals` (anorms.h): the 162 precomputed vertex normals an MDL
@@ -1091,7 +1092,8 @@ pub(super) fn prepare_viewmodel<'a>(frame: &Frame<'_, 'a>, vm: &Viewmodel<'a>) -
     };
     let light = alias_entity_light(scene.world, origin, scene.light_styles, frame.torches, scene.dlights, true);
     // `cl.viewent`'s syncbase is 0.
-    alias_prepare(&view, &ent, 0, light, true, scene.time as f32, scene.colormap)
+    let placement = alias_setup_transform(&view, &ent);
+    alias_prepare(&view, &ent, placement, light, true, scene.time as f32, scene.colormap)
 }
 
 #[cfg(test)]
