@@ -608,12 +608,34 @@ fn alias_project(fv: &mut FinalVert, av: [f32; 3], view: &AliasView, ziscale: f3
     fv.v[1] = c_ftoi(av[1] * view.yscale * zi + view.ycenter);
 }
 
-/// One triangle for `D_PolysetDraw`: its screen vertices, and whether it
-/// faces front (a back-facing seam vertex takes the skin's back half).
-#[derive(Clone, Copy)]
-struct PolyTri {
-    v: [FinalVert; 3],
-    facesfront: bool,
+/// A triangle ready for the rasteriser. The vertex flags have already
+/// selected the skin half, and the signed screen area doubles as the
+/// gradient denominator.
+pub(super) struct PolyTri {
+    pub(super) v: [[i32; 6]; 3],
+    pub(super) denom: i32,
+}
+
+impl PolyTri {
+    #[inline]
+    pub(super) fn new(v: [&FinalVert; 3], facesfront: bool, seamfixup: i32) -> Option<Self> {
+        let denom = (v[0].v[1] - v[1].v[1])
+            .wrapping_mul(v[0].v[0] - v[2].v[0])
+            .wrapping_sub((v[0].v[0] - v[1].v[0]).wrapping_mul(v[0].v[1] - v[2].v[1]));
+        // Desktop x-ray captures include the back faces.
+        if !cfg!(feature = "std") && denom >= 0 {
+            return None;
+        }
+        let mut p = [v[0].v, v[1].v, v[2].v];
+        if !facesfront && denom < 0 {
+            for (pi, vi) in p.iter_mut().zip(v) {
+                if vi.flags & ALIAS_ONSEAM != 0 {
+                    pi[2] += seamfixup;
+                }
+            }
+        }
+        Some(Self { v: p, denom })
+    }
 }
 
 /// An alias model ready for the bands: `R_AliasDrawModel` up to the
@@ -638,7 +660,7 @@ impl AliasDraw<'_> {
     /// vertex `(x, y, 1/z)` with `1/z` in the z-buffer's units (`>> 16` of
     /// the finalvert's), for an x-ray capture.
     pub(super) fn xray_triangles(&self) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
-        self.tris.iter().map(|t| t.v.map(|fv| [fv.v[0] as f32, fv.v[1] as f32, fv.v[5] as f32 / 65536.0]))
+        self.tris.iter().map(|t| t.v.map(|v| [v[0] as f32, v[1] as f32, v[5] as f32 / 65536.0]))
     }
 
     /// `D_PolysetDraw` of the model into `fb`'s rows: the points, then the
@@ -650,7 +672,7 @@ impl AliasDraw<'_> {
         fb.draw_final_verts(&self.setup, &self.points);
         for t in &self.tris {
             if !cfg!(feature = "std") || fb.touches(&t.v) {
-                fb.polyset_draw(&self.setup, t.v, t.facesfront);
+                fb.draw_triangle(&self.setup, t);
             }
         }
     }
@@ -737,25 +759,18 @@ fn alias_prepare<'a>(
         }
     }
     let vert = |i: i32| usize::try_from(i).ok().filter(|&i| i < fverts.len());
-    let mut points = Vec::new();
     // Most closed meshes have at most half their faces pointing at the eye.
     let capacity = if cfg!(feature = "std") { mdl.triangles.len() } else { mdl.triangles.len().div_ceil(2) };
     let mut tris = Vec::with_capacity(capacity);
     if trivial_accept != 0 {
-        // R_AliasPrepareUnclippedPoints: D_PolysetDrawFinalVerts' points
-        // (those inside the view), then the triangles.
-        if setup.subdiv {
-            points.extend(
-                fverts
-                    .iter()
-                    .filter(|fv| fv.v[0] < view.right && fv.v[1] < view.bottom && fv.v[0] >= 0 && fv.v[1] >= 0),
-            );
-        }
         for tri in &mdl.triangles {
             if let (Some(a), Some(b), Some(c)) =
                 (vert(tri.vertindex[0]), vert(tri.vertindex[1]), vert(tri.vertindex[2]))
             {
-                emit_triangle(&mut tris, [fverts[a], fverts[b], fverts[c]], tri.facesfront != 0);
+                let v = [&fverts[a], &fverts[b], &fverts[c]];
+                if let Some(t) = PolyTri::new(v, tri.facesfront != 0, setup.seamfixup) {
+                    tris.push(t);
+                }
             }
         }
     } else {
@@ -766,20 +781,22 @@ fn alias_prepare<'a>(
             else {
                 continue;
             };
-            let pfv = [fverts[a], fverts[b], fverts[c]];
+            let pfv = [&fverts[a], &fverts[b], &fverts[c]];
             let all = pfv[0].flags & pfv[1].flags & pfv[2].flags;
             let any = pfv[0].flags | pfv[1].flags | pfv[2].flags;
             if all & (ALIAS_XY_CLIP_MASK | ALIAS_Z_CLIP) != 0 {
                 continue; // completely clipped
             }
             if any & (ALIAS_XY_CLIP_MASK | ALIAS_Z_CLIP) == 0 {
-                emit_triangle(&mut tris, pfv, tri.facesfront != 0);
+                if let Some(t) = PolyTri::new(pfv, tri.facesfront != 0, setup.seamfixup) {
+                    tris.push(t);
+                }
             } else {
                 alias_clip_triangle(
                     &mut tris,
                     &setup,
                     view,
-                    pfv,
+                    [*pfv[0], *pfv[1], *pfv[2]],
                     [aux[a], aux[b], aux[c]],
                     tri.facesfront != 0,
                     &mut scratch,
@@ -787,29 +804,22 @@ fn alias_prepare<'a>(
             }
         }
     }
+    // A subdivided model draws its vertices first. Reuse the projected
+    // buffer now that all triangles have consumed the original indices.
+    let points = if setup.subdiv {
+        fverts.retain(|fv| fv.v[0] < view.right && fv.v[1] < view.bottom && fv.v[0] >= 0 && fv.v[1] >= 0);
+        fverts
+    } else {
+        Vec::new()
+    };
     // Without std the sole band owns the entire view. Avoid two extra
     // passes over the triangles to find which bands they intersect.
-    let reach =
-        if cfg!(feature = "std") { screen_box(points.iter().chain(tris.iter().flat_map(|t| &t.v))) } else { None };
+    let reach = if cfg!(feature = "std") {
+        screen_box(points.iter().map(|fv| &fv.v).chain(tris.iter().flat_map(|t| &t.v)))
+    } else {
+        None
+    };
     Some(AliasDraw { setup, points, tris, reach })
-}
-
-/// On small targets discard back faces and zero-area triangles before storing
-/// 3 full vertices per face and visiting them again in each render band.
-/// Match PolyFramebuffer::polyset_draw *after* clipping and integer rounding.
-/// Desktop keeps all triangles for the x-ray capture.
-#[inline]
-fn emit_triangle(tris: &mut Vec<PolyTri>, v: [FinalVert; 3], facesfront: bool) {
-    #[cfg(not(feature = "std"))]
-    {
-        let denom = (v[0].v[1] - v[1].v[1])
-            .wrapping_mul(v[0].v[0] - v[2].v[0])
-            .wrapping_sub((v[0].v[0] - v[1].v[0]).wrapping_mul(v[0].v[1] - v[2].v[1]));
-        if denom >= 0 {
-            return;
-        }
-    }
-    tris.push(PolyTri { v, facesfront });
 }
 
 /// A clipped-polygon vertex: the final vertex and its view-space position.
@@ -927,7 +937,10 @@ fn alias_clip_triangle(
         v.flags = 0;
     }
     for i in 1..poly.len().saturating_sub(1) {
-        emit_triangle(tris, [poly[0].0, poly[i].0, poly[i + 1].0], facesfront);
+        let v = [&poly[0].0, &poly[i].0, &poly[i + 1].0];
+        if let Some(t) = PolyTri::new(v, true, 0) {
+            tris.push(t);
+        }
     }
 }
 

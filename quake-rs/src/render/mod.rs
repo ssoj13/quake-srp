@@ -1007,6 +1007,7 @@ impl<'s, 'a> Frame<'s, 'a> {
 /// lighting) than the one begun starts a new map itself, so a forgotten
 /// `begin_map` costs a cold cache, never a wrong pixel.
 pub struct Renderer {
+    phase_hook: Option<fn(WorkerPhase)>,
     texture_worker: Option<TextureWorker>,
     texture_batch: Option<TextureBatch>,
     /// The shape of the world [`Renderer::begin_map`] was called for.
@@ -1066,7 +1067,36 @@ impl Default for Renderer {
     }
 }
 
+/// Boundaries of the single-view texture-worker path. A host can sample
+/// its hardware clock here without enabling the serial render profiler.
+#[derive(Clone, Copy, Debug)]
+pub enum WorkerPhase {
+    /// Beginning of BSP traversal, clipping and surface preparation.
+    World,
+    /// Build the cache-hit list.
+    Batch,
+    /// Prepare visible models while the worker samples cached spans.
+    Prepare,
+    /// Bake missing surface blocks.
+    Light,
+    /// Rasterize local spans and write depth.
+    Spans,
+    /// Wait for the other CPU.
+    Join,
+    /// Merge the worker's spans.
+    Composite,
+    /// Draw models, sprites and particles.
+    Entities,
+    /// World and entity passes completed.
+    Done,
+}
+
 impl Renderer {
+    /// Observe texture-worker phases. The callback runs on the submitting CPU.
+    pub fn set_worker_phase_hook(&mut self, hook: Option<fn(WorkerPhase)>) {
+        self.phase_hook = hook;
+    }
+
     /// Offload cached spans of a single view. The caller retains the BSP,
     /// depth buffer, model preparation, uncached materials and final image.
     pub fn set_texture_worker(&mut self, worker: Option<TextureWorker>) {
@@ -1079,6 +1109,7 @@ impl Renderer {
     /// A renderer with no map begun and the profiler off.
     pub fn new() -> Renderer {
         Renderer {
+            phase_hook: None,
             texture_worker: None,
             texture_batch: None,
             map: None,
@@ -1372,6 +1403,13 @@ impl Renderer {
                 continue;
             }
             let frame = Frame::with_torches(&view.scene, w, h, torches);
+            let hook = self.phase_hook;
+            let phase = |stage| {
+                if let Some(f) = hook {
+                    f(stage);
+                }
+            };
+            phase(WorkerPhase::World);
             let Some(world) = self.edge.build(&frame, &mut self.surfaces, &mut jobs, &mut self.prof) else {
                 continue;
             };
@@ -1389,17 +1427,29 @@ impl Renderer {
                     && view.x + w <= stride
                     && (view.y + h) * stride <= rows.len()
             }) {
+                phase(WorkerPhase::Batch);
                 if let Some((batch, delegated_rows)) = world.batch(&mut self.texture_batch) {
+                    let count = jobs.len();
                     let bakes = surf::Bakes::new(jobs);
                     let pixels = &mut rows[view.y * stride..(view.y + h) * stride];
                     let mut entities = None;
                     let mut result = worker(batch, &mut || {
                         if entities.is_none() {
+                            phase(WorkerPhase::Prepare);
                             entities = Some(Entities::prepare(&frame, &mut self.prof));
+                            if hook.is_some() {
+                                phase(WorkerPhase::Light);
+                                for i in 0..count {
+                                    bakes.block(i);
+                                }
+                            }
+                            phase(WorkerPhase::Spans);
                             let mut band = band::Band::placed(w, pixels, stride, view.x, mine);
                             world.draw_spans(&mut band, &frame, &bakes, world.persp(), delegated_rows);
+                            phase(WorkerPhase::Join);
                         }
                     });
+                    phase(WorkerPhase::Composite);
                     let ok = entities.is_some()
                         && result.as_ref().is_some_and(|b| b.composite(&mut pixels[view.x..], stride));
                     if let Some(batch) = result.as_mut() {
@@ -1410,11 +1460,13 @@ impl Renderer {
                     if !ok {
                         world.draw_band(&mut band, &frame, &bakes);
                     }
+                    phase(WorkerPhase::Entities);
                     entities
                         .unwrap_or_else(|| Entities::prepare(&frame, &mut self.prof))
                         .draw(&mut band, &mut self.prof);
                     self.surfaces.baked(&bakes.finish());
                     self.edge.recycle(world);
+                    phase(WorkerPhase::Done);
                     return;
                 }
             }

@@ -4,7 +4,7 @@
 //! Source: `WinQuake/d_polyse.c` — `D_PolysetDraw`, `D_RasterizeAliasPolySmooth`,
 //! `D_PolysetCalcGradients`, `D_PolysetDrawSpans8`; `adivtab.h`.
 
-use super::alias::{ALIAS_ONSEAM, AliasSetup, FinalVert};
+use super::alias::{AliasSetup, FinalVert, PolyTri};
 use super::band::Band;
 use super::raster::c_ftoi;
 #[cfg(not(feature = "std"))]
@@ -78,8 +78,8 @@ fn reference_floor_div_mod(numer: f64, denom: f64) -> (i32, i32) {
 
 /// The box `verts` lie in on the screen: their least and greatest columns,
 /// then rows (`None` of no vertex).
-pub(super) fn screen_box<'v>(verts: impl IntoIterator<Item = &'v FinalVert>) -> Option<[i64; 4]> {
-    let mut verts = verts.into_iter().map(|p| (i64::from(p.v[0]), i64::from(p.v[1])));
+pub(super) fn screen_box<'v>(verts: impl IntoIterator<Item = &'v [i32; 6]>) -> Option<[i64; 4]> {
+    let mut verts = verts.into_iter().map(|p| (i64::from(p[0]), i64::from(p[1])));
     let (u, row) = verts.next()?;
     Some(verts.fold([u, u, row, row], |[umin, umax, vmin, vmax], (u, row)| {
         [umin.min(u), umax.max(u), vmin.min(row), vmax.max(row)]
@@ -248,36 +248,36 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
     /// test, `R_AliasPrepareUnclippedPoints`).
     pub(super) fn draw_final_verts(&mut self, setup: &AliasSetup, fverts: &[FinalVert]) {
         for fv in fverts {
-            let ptex = (fv.v[3] >> 16) as isize * setup.skinwidth as isize + (fv.v[2] >> 16) as isize;
-            let pix = Self::shade(setup, ptex, fv.v[4]);
-            self.plot(fv.v[1] as isize * self.width + fv.v[0] as isize, fv.v[5], pix, setup);
+            self.plot_vertex(setup, &fv.v);
         }
     }
 
-    /// `D_PolysetDraw` for one triangle: `D_DrawSubdiv` or `D_DrawNonSubdiv`,
-    /// both of which skip back faces and move the back-facing seam vertices to
-    /// the skin's back half.
-    pub(super) fn polyset_draw(&mut self, setup: &AliasSetup, v: [FinalVert; 3], facesfront: bool) {
-        let d_xdenom = (v[0].v[1] - v[1].v[1])
-            .wrapping_mul(v[0].v[0] - v[2].v[0])
-            .wrapping_sub((v[0].v[0] - v[1].v[0]).wrapping_mul(v[0].v[1] - v[2].v[1]));
-        if d_xdenom >= 0 {
+    #[inline]
+    fn plot_vertex(&mut self, setup: &AliasSetup, v: &[i32; 6]) {
+        let ptex = (v[3] >> 16) as isize * setup.skinwidth as isize + (v[2] >> 16) as isize;
+        let pix = Self::shade(setup, ptex, v[4]);
+        self.plot(v[1] as isize * self.width + v[0] as isize, v[5], pix, setup);
+    }
+
+    #[cfg(test)]
+    fn polyset_draw(&mut self, setup: &AliasSetup, v: [FinalVert; 3], facesfront: bool) {
+        if let Some(t) = PolyTri::new([&v[0], &v[1], &v[2]], facesfront, setup.seamfixup) {
+            self.draw_triangle(setup, &t);
+        }
+    }
+
+    /// `D_PolysetDraw` for one triangle already classified and seam-adjusted.
+    pub(super) fn draw_triangle(&mut self, setup: &AliasSetup, tri: &PolyTri) {
+        if tri.denom >= 0 {
             return;
         }
-        let mut p = [v[0].v, v[1].v, v[2].v];
-        if !facesfront {
-            for (pi, vi) in p.iter_mut().zip(v.iter()) {
-                if vi.flags & ALIAS_ONSEAM != 0 {
-                    pi[2] += setup.seamfixup;
-                }
-            }
-        }
+        let p = &tri.v;
         if setup.subdiv {
             // D_DrawSubdiv: one light for the whole triangle (vertex 0's).
-            let light = v[0].v[4] & 0xFF00;
-            self.recursive_triangle(setup, light, p[0], p[1], p[2], 0);
+            let light = p[0][4] & 0xFF00;
+            self.recursive_triangle(setup, light, &p[0], &p[1], &p[2], 0);
         } else {
-            self.rasterize_smooth(setup, p, d_xdenom);
+            self.rasterize_smooth(setup, p, tri.denom);
         }
     }
 
@@ -289,9 +289,9 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
         &mut self,
         setup: &AliasSetup,
         light: i32,
-        lp1: [i32; 6],
-        lp2: [i32; 6],
-        lp3: [i32; 6],
+        lp1: &[i32; 6],
+        lp2: &[i32; 6],
+        lp3: &[i32; 6],
         depth: u32,
     ) {
         if depth > 64 {
@@ -302,11 +302,11 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
             let dv = b[1] - a[1];
             !(-1..=1).contains(&du) || !(-1..=1).contains(&dv)
         };
-        let (lp1, lp2, lp3) = if far(&lp1, &lp2) {
+        let (lp1, lp2, lp3) = if far(lp1, lp2) {
             (lp1, lp2, lp3)
-        } else if far(&lp2, &lp3) {
+        } else if far(lp2, lp3) {
             (lp2, lp3, lp1) // split2
-        } else if far(&lp3, &lp1) {
+        } else if far(lp3, lp1) {
             (lp3, lp1, lp2) // split3
         } else {
             return; // entire tri is filled
@@ -322,8 +322,8 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
             let pix = Self::shade(setup, ptex, light);
             self.plot(new[1] as isize * self.width + new[0] as isize, new[5], pix, setup);
         }
-        self.recursive_triangle(setup, light, lp3, lp1, new, depth + 1);
-        self.recursive_triangle(setup, light, lp3, new, lp2, depth + 1);
+        self.recursive_triangle(setup, light, lp3, lp1, &new, depth + 1);
+        self.recursive_triangle(setup, light, lp3, &new, lp2, depth + 1);
     }
 
     /// `D_PolysetSetUpForLineScan` (d_polyse.c): Bresenham setup for an edge.
@@ -333,8 +333,8 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
         let tn = endv - startv;
         if (-15..=16).contains(&tm) && (-15..=16).contains(&tn) {
             let (q, r) = ADIVTAB[(((tm + 15) << 5) + (tn + 15)) as usize];
-            self.ubasestep = q;
-            self.erroradjustup = r;
+            self.ubasestep = i32::from(q);
+            self.erroradjustup = i32::from(r);
         } else {
             let (q, r) = floor_div_mod(tm, tn);
             self.ubasestep = q;
@@ -413,7 +413,7 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
     /// rasteriser's edges step between the vertices; a subdivided triangle's
     /// points are midpoints of them). A triangle wholly outside is another
     /// band's.
-    pub(super) fn touches(&self, v: &[FinalVert; 3]) -> bool {
+    pub(super) fn touches(&self, v: &[[i32; 6]; 3]) -> bool {
         screen_box(v).is_some_and(|corners| self.touches_box(&corners))
     }
 
@@ -593,7 +593,7 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
     /// `D_RasterizeAliasPolySmooth` + `D_PolysetSetEdgeTable` (d_polyse.c):
     /// fill one screen triangle, top to bottom, left edge exclusive of the
     /// right.
-    fn rasterize_smooth(&mut self, setup: &AliasSetup, p: [[i32; 6]; 3], d_xdenom: i32) {
+    fn rasterize_smooth(&mut self, setup: &AliasSetup, p: &[[i32; 6]; 3], d_xdenom: i32) {
         // D_PolysetSetEdgeTable
         let mut edgetableindex = 0usize;
         let table = 'table: {
@@ -628,7 +628,18 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
             return;
         }
 
-        self.calc_gradients(&p, d_xdenom, setup.skinwidth);
+        // For a one-row triangle the bottom edge is excluded. A single
+        // top vertex covers nothing. A unit top edge draws its left vertex
+        // with no interpolation, so neither case needs gradient setup.
+        if numleft == 1 && numright == 1 && initialleftheight == 1 {
+            match prighttop[0] - plefttop[0] {
+                0 => return,
+                1 => return self.plot_vertex(setup, &plefttop),
+                _ => {}
+            }
+        }
+
+        self.calc_gradients(p, d_xdenom, setup.skinwidth);
 
         // scan out the top (and possibly only) part of the left edge
         self.next_span = 0;
@@ -697,7 +708,7 @@ impl<'b, 'a> PolyFramebuffer<'b, 'a> {
 /// for both in -15..=16, indexed `((num+15) << 5) + (den+15)` — the small-edge
 /// shortcut of `D_PolysetSetUpForLineScan`.
 #[rustfmt::skip]
-static ADIVTAB: [(i32, i32); 1024] = [
+static ADIVTAB: [(i8, i8); 1024] = [
     (1, 0), (1, -1), (1, -2), (1, -3), (1, -4), (1, -5), (1, -6), (1, -7), (2, -1), (2, -3), (3, 0), (3, -3), (5, 0), (7, -1), (15, 0), (0, 0),
     (-15, 0), (-8, 1), (-5, 0), (-4, 1), (-3, 0), (-3, 3), (-3, 6), (-2, 1), (-2, 3), (-2, 5), (-2, 7), (-2, 9), (-2, 11), (-2, 13), (-1, 0), (-1, 1),
     (0, -14), (1, 0), (1, -1), (1, -2), (1, -3), (1, -4), (1, -5), (1, -6), (2, 0), (2, -2), (2, -4), (3, -2), (4, -2), (7, 0), (14, 0), (0, 0),
@@ -794,7 +805,7 @@ mod tests {
         for tm in -15..=16 {
             for tn in 1..=16 {
                 let t = ADIVTAB[(((tm + 15) << 5) + (tn + 15)) as usize];
-                assert_eq!(t, floor_div_mod(tm, tn), "{tm}/{tn}");
+                assert_eq!((i32::from(t.0), i32::from(t.1)), floor_div_mod(tm, tn), "{tm}/{tn}");
             }
         }
     }
@@ -821,6 +832,32 @@ mod tests {
         let mut band = Band::whole(img.w, &mut img.pixels, &mut zbuf);
         let mut fb = PolyFramebuffer::new(&mut band);
         fb.polyset_draw(&setup, [fv(verts[0]), fv(verts[1]), fv(verts[2])], true);
+    }
+
+    #[test]
+    fn one_row_triangles_cover_only_the_top_left_pixel() {
+        for offset in 0..3 {
+            for (mut verts, expected) in [([(2, 2), (3, 2), (3, 3)], 42), ([(2, 2), (3, 3), (2, 3)], 0)] {
+                verts.rotate_left(offset);
+                let mut img = Image::new(4, 4, 0);
+                polyset_fill(&mut img, verts, 42, 0, None);
+                let mut pixels = [0u8; 16];
+                pixels[10] = expected;
+                assert_eq!(img.pixels.as_slice(), pixels);
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_setup_fixup_is_local_to_the_seam() {
+        let vertex = |u, v, flags| FinalVert { v: [u, v, 7, 0, 0, 0], flags };
+        let vertices = [vertex(0, 0, 0), vertex(4, 0, crate::render::alias::ALIAS_ONSEAM), vertex(4, 3, 0)];
+        let refs = [&vertices[0], &vertices[1], &vertices[2]];
+        let back = PolyTri::new(refs, false, 1 << 16).unwrap();
+        assert_eq!(back.denom, -12);
+        assert_eq!(back.v.map(|p| p[2]), [7, 7 + (1 << 16), 7]);
+        let front = PolyTri::new(refs, true, 1 << 16).unwrap();
+        assert_eq!(front.v.map(|p| p[2]), [7; 3]);
     }
 
     #[test]

@@ -852,6 +852,9 @@ impl<'g, const N: usize> SegmentEnds<'g, N> {
 /// the surface comes out from behind a nearer one (`R_ScanEdges` cuts its
 /// spans there). The float arithmetic is the C's ([`FloatSpan`]): the asm's
 /// is x87 at single precision, which the oracle's C reproduces in floats.
+// Keep this kernel separate from the other perspective modes so an
+// embedded linker can place just the 16-pixel sampler in fast memory.
+#[cfg_attr(target_arch = "xtensa", inline(never))]
 fn span16_cached(crow: &mut [u8], u: usize, v: usize, g: &SurfGrads, block: &[u8], bw: usize) {
     let acc = FloatSpan::start(g, u, v);
     let (s0, t0) = acc.st(g);

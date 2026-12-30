@@ -68,7 +68,7 @@ pub(super) struct ParticleDot {
     v: usize,
     pix: usize,
     rows: usize,
-    izi: i64,
+    izi: i16,
     color: u8,
 }
 
@@ -102,7 +102,7 @@ pub(super) fn project_particles(cam: &Camera, proj: &ParticleProjection, particl
             v: v as usize,
             pix: pix as usize,
             rows: (pix << proj.y_aspect_shift) as usize,
-            izi,
+            izi: izi as i16,
             color,
         });
     }
@@ -116,19 +116,14 @@ pub(super) fn project_particles(cam: &Camera, proj: &ParticleProjection, particl
 /// truncated to the short. Particles of a burst often share an `izi`; the
 /// later one in the list wins those ties, as in the C.
 pub(super) fn draw_particle_dots(band: &mut Band, dots: &[ParticleDot]) {
-    let w = band.width();
-    let own = band.indices();
     for d in dots {
-        for row in 0..d.rows {
-            let base = (d.v + row) * w + d.u;
-            if base >= own.end || base + d.pix <= own.start {
-                continue; // another band's
-            }
-            for idx in base..base + d.pix {
-                if let Some((dst, z)) = band.at(idx) {
-                    // if (pz[i] <= izi) { pz[i] = izi; pdest[i] = color; }
-                    if *z as i64 <= d.izi {
-                        *z = d.izi as i16;
+        // Projection already excluded squares crossing the view's edges.
+        // Check and locate each row once, not every particle pixel.
+        for row in d.v..d.v + d.rows {
+            if let Some((pixels, depths)) = band.span(d.u, row, d.pix) {
+                for (dst, z) in pixels.iter_mut().zip(depths) {
+                    if *z <= d.izi {
+                        *z = d.izi;
                         *dst = d.color;
                     }
                 }

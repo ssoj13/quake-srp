@@ -5,7 +5,9 @@
 //! (the lit surface cache, `D_CacheSurface`); the port adds the static-geometry
 //! and lightmap caches the world pass reuses between frames.
 
-use super::light::{COLORMAP_LEN, LIGHTSTYLES, LightMap, Luxels, STYLE_NONE, any_dlight_reaches, face_lightmap_with};
+use super::light::{
+    COLORMAP_LEN, FaceExtents, LIGHTSTYLES, LightMap, Luxels, STYLE_NONE, face_extents, face_lightmap_at,
+};
 use super::stats::Profiler;
 use super::torch::FaceTorches;
 use crate::bsp::Bsp;
@@ -26,45 +28,27 @@ use std::sync::{Arc, OnceLock as OnceCell};
 /// surfedge/edge/vertex walk in [`render_bsp`](super::render_bsp).
 pub(super) fn face_world_poly(bsp: &Bsp, face: &crate::bsp::DFace, out: &mut Vec<Vec3>) -> bool {
     out.clear();
-    let numedges = face.numedges as i64;
-    if numedges < 3 {
-        return false;
+    let Some(points) = face_points(bsp, face) else { return false };
+    for point in points {
+        let Some(point) = point else { return false };
+        out.push(point);
     }
-    let firstedge = face.firstedge as i64;
-    if firstedge < 0 {
-        return false;
-    }
-    for i in 0..numedges {
-        let se_index: usize = match (firstedge + i).try_into() {
-            Ok(x) => x,
-            Err(_) => return false,
-        };
-        let se = match bsp.surfedges.get(se_index) {
-            Some(&s) => s,
-            None => return false,
-        };
-        let (edge_index, slot): (usize, usize) = if se >= 0 {
-            (se as usize, 0)
-        } else {
-            match (se as i64).checked_neg() {
-                Some(n) if n >= 0 => (n as usize, 1),
-                _ => return false,
-            }
-        };
-        let edge = match bsp.edges.get(edge_index) {
-            Some(e) => e,
-            None => return false,
-        };
-        let vid = match edge.v.get(slot) {
-            Some(&id) => id as usize,
-            None => return false,
-        };
-        match bsp.vertexes.get(vid) {
-            Some(v) => out.push(v.point),
-            None => return false,
-        }
-    }
-    out.len() >= 3
+    true
+}
+
+/// Projecting a face's bounds only needs a single pass over its vertices.
+pub(super) fn face_points<'a>(
+    bsp: &'a Bsp,
+    face: &crate::bsp::DFace,
+) -> Option<impl Iterator<Item = Option<Vec3>> + 'a> {
+    let start = usize::try_from(face.firstedge).ok()?;
+    let n = usize::try_from(face.numedges).ok().filter(|&n| n >= 3)?;
+    let edges = bsp.surfedges.get(start..start.checked_add(n)?)?;
+    Some(edges.iter().map(|&se| {
+        let edge = bsp.edges.get(se.unsigned_abs() as usize)?;
+        let vid = edge.v[usize::from(se < 0)] as usize;
+        Some(bsp.vertexes.get(vid)?.point)
+    }))
 }
 
 /// Outward face normal from its plane, flipped for back-side faces.
@@ -187,9 +171,6 @@ struct LightCacheEntry {
     /// The combined luxel grid (no dynamic light folded in: a dlit face is
     /// rebuilt every frame and never stored).
     luxels: Vec<f32>,
-    lmw: usize,
-    lmh: usize,
-    texmins: [f32; 2],
 }
 
 /// One lit SURFACE block (`d_surf.c`'s `surfcache_t`): the face's texture at
@@ -312,7 +293,7 @@ impl TexelBudget {
 /// texel budget fills, then shade directly if all remaining blocks are in use.
 #[derive(Default)]
 pub(super) struct SurfaceCaches {
-    geoms: Vec<Option<Vec<Vec3>>>,
+    geoms: Vec<Option<FaceExtents>>,
     lights: Vec<Option<LightCacheEntry>>,
     blocks: Vec<[CacheSlot; NUM_MIPS]>,
     #[cfg(not(feature = "std"))]
@@ -636,7 +617,7 @@ pub(super) struct SurfaceRequest<'r, 'a> {
     /// The steady torches lighting the face, at this frame's scales (the
     /// 2026 `r_torchflicker`; [`FaceTorches::NONE`] with it off).
     pub(super) torches: FaceTorches<'r>,
-    /// A dynamic light reaches the face ([`any_dlight_reaches`]).
+    /// A dynamic light reaches the face ([`any_dlight_reaches`](super::light::any_dlight_reaches)).
     pub(super) dlit: bool,
     pub(super) mip: u32,
 }
@@ -941,15 +922,6 @@ fn style_scales(
     (scales, n_styles)
 }
 
-/// A face's polygon ([`face_world_poly`]), empty when it cannot be built.
-fn face_poly_or_empty(bsp: &Bsp, face: &crate::bsp::DFace) -> Vec<Vec3> {
-    let mut poly = Vec::new();
-    if !face_world_poly(bsp, face, &mut poly) {
-        poly.clear();
-    }
-    poly
-}
-
 /// `R_DrawSurface` with `R_DrawSurfaceBlock8_mip0..3` (`r_surf.c`): fill `out`
 /// (`bw x bh`, the surface at mip level `mip`) from the level's texture (`tex`,
 /// `smax x tmax`, tiled from `texturemins >> mip`) and the face's inverted
@@ -1017,12 +989,20 @@ impl Level<'_> {
         // `soffset`/`basetoffset`: where the surface's first texel falls in the tiled
         // texture ("+ (smax << 16)" in the C only keeps the % positive).
         let soffset = (texmins[0] >> mip).rem_euclid(smax as i32) as usize;
-        let toffset = (texmins[1] >> mip).rem_euclid(tmax as i32) as usize;
+        let mut t = (texmins[1] >> mip).rem_euclid(tmax as i32) as usize;
         let lux = |x: usize, y: usize| light.get(y * lmw + x).copied().unwrap_or(1 << 6);
         for v in 0..nv {
             // The texture row under each of the blocks' rows, once for the
             // whole row of blocks.
-            let trow: [usize; N] = core::array::from_fn(|i| (toffset + v * N + i) % tmax * smax);
+            let trow: [usize; N] = core::array::from_fn(|_| {
+                let offset = t * smax;
+                t += 1;
+                if t == tmax {
+                    t = 0;
+                }
+                offset
+            });
+            let mut s = soffset;
             for u in 0..nh {
                 // r_lightptr[0], r_lightptr[1], and the same one lightmap row down.
                 let mut lightleft = lux(u, v);
@@ -1031,7 +1011,12 @@ impl Level<'_> {
                 let lightrightstep = (lux(u + 1, v + 1) - lightright) >> shift;
                 // The block's first texture column (the C wraps `soffset` a block at a
                 // time; id's textures are 16-aligned, so this is the same column).
-                let s0 = (soffset + u * N) % smax;
+                let s0 = s;
+                s += N;
+                if s >= smax {
+                    // Even a non-standard texture narrower than one block can wrap.
+                    s = if N <= smax { s - smax } else { s % smax };
+                }
                 for (i, &trow) in trow.iter().enumerate() {
                     let y = v * N + i;
                     let src = &tex[trow..trow + smax];
@@ -1067,14 +1052,14 @@ impl Level<'_> {
 }
 
 impl SurfaceCaches {
-    /// A world face's polygon (`face_world_poly`, empty when that fails),
-    /// built the first time it is asked for: the world never moves. `face`
-    /// must be `bsp.faces[idx]`; `None` for a face number past the map begun.
-    /// ([`SurfaceCaches::world_lightmap`] reads the same slots.)
-    #[cfg(test)]
-    pub(super) fn geom(&mut self, bsp: &Bsp, idx: usize, face: &crate::bsp::DFace) -> Option<&[Vec3]> {
+    /// Only the quantized bounds are reused by lighting. Keep those instead
+    /// of a separate heap allocation of vertices for each visible world face.
+    pub(super) fn geom(&mut self, bsp: &Bsp, idx: usize, face: &crate::bsp::DFace) -> Option<FaceExtents> {
         let slot = self.geoms.get_mut(idx)?;
-        Some(slot.get_or_insert_with(|| face_poly_or_empty(bsp, face)))
+        if slot.is_none() {
+            *slot = face_extents(bsp, face);
+        }
+        *slot
     }
 
     /// The lightmap of world face `idx` (`face` is `bsp.faces[idx]`) for this
@@ -1102,28 +1087,21 @@ impl SurfaceCaches {
         light_styles: &[f32; LIGHTSTYLES],
         torches: FaceTorches,
         dlights: &[crate::dlight::DynamicLight],
-        // The face's `R_MarkLights` mask for this frame (see [`mark_dlights`]).
+        // The face's R_MarkLights mask, cleared by the caller when the
+        // spatial test excludes every marked light.
         dlightbits: u32,
     ) -> Option<LightMap<'a>> {
         let (scales, n_styles) = style_scales(face, light_styles);
-        let dlit = any_dlight_reaches(bsp, face, dlights, dlightbits);
-        let unkept;
-        let poly: &[Vec3] = match self.geoms.get_mut(idx) {
-            Some(slot) => slot.get_or_insert_with(|| face_poly_or_empty(bsp, face)),
-            None => {
-                unkept = face_poly_or_empty(bsp, face);
-                &unkept
-            }
-        };
+        let bounds = if idx < self.geoms.len() { self.geom(bsp, idx, face)? } else { face_extents(bsp, face)? };
         let entry = self.lights.get_mut(idx);
-        if dlit {
+        if dlightbits != 0 && !dlights.is_empty() {
             // A dlight touches this face: rebuild every frame and DROP any cached
             // entry (so we never reuse a stale, dlight-free buffer next frame, and
             // never bake a moving dlight into the cache).
             if let Some(e) = entry {
                 *e = None;
             }
-            return face_lightmap_with(bsp, face, poly, light_styles, torches, dlights, dlightbits);
+            return face_lightmap_at(bsp, face, bounds, light_styles, torches, dlights, dlightbits);
         }
         // No dlight: try the cache.
         let entry = match entry {
@@ -1136,26 +1114,18 @@ impl SurfaceCaches {
                 // bit-identical to rebuilding).
                 return Some(LightMap {
                     luxels: Luxels::Owned(e.luxels.clone()),
-                    lmw: e.lmw,
-                    lmh: e.lmh,
-                    texmins: e.texmins,
+                    lmw: (bounds.1[0] / 16 + 1) as usize,
+                    lmh: (bounds.1[1] / 16 + 1) as usize,
+                    texmins: bounds.0.map(|x| x as f32),
                 });
             }
             e => e,
         };
         // MISS: build fresh (no dlights -> the pure static/style combine), then
         // cache it if it is the owned combine.
-        let built = face_lightmap_with(bsp, face, poly, light_styles, torches, &[], 0)?;
+        let built = face_lightmap_at(bsp, face, bounds, light_styles, torches, &[], 0)?;
         if let (Luxels::Owned(v), Some(e)) = (&built.luxels, entry) {
-            *e = Some(LightCacheEntry {
-                style_scales: scales,
-                n_styles,
-                torches: torches.key(),
-                luxels: v.clone(),
-                lmw: built.lmw,
-                lmh: built.lmh,
-                texmins: built.texmins,
-            });
+            *e = Some(LightCacheEntry { style_scales: scales, n_styles, torches: torches.key(), luxels: v.clone() });
         }
         Some(built)
     }
@@ -1177,7 +1147,7 @@ mod tests {
     fn caches_with_poly(bsp: &Bsp, poly: &[Vec3]) -> SurfaceCaches {
         let mut c = SurfaceCaches::default();
         c.begin_map(bsp.faces.len());
-        c.geoms[0] = Some(poly.to_vec());
+        c.geoms[0] = super::super::light::surface_extents(&bsp.texinfo[0], poly);
         c
     }
 
@@ -1356,7 +1326,7 @@ mod tests {
         bsp_b.faces.push(face_b.clone());
         bsp_b.faces.push(face_b.clone());
         caches.begin_map(bsp_b.faces.len());
-        caches.geoms[0] = Some(poly_b.clone());
+        caches.geoms[0] = super::super::light::surface_extents(&bsp_b.texinfo[0], &poly_b);
 
         let got = caches.world_lightmap(&bsp_b, 0, &face_b, &scales, FaceTorches::NONE, &[], 0).expect("present");
         let fresh_b = face_lightmap_dyn(&bsp_b, &face_b, &poly_b, &scales, &[], 0).expect("present");
@@ -2368,13 +2338,14 @@ mod tests {
         let (bsp, face, _poly) = two_style_face_bsp([0, 1, 255, 255], 100, 200);
         let mut caches = SurfaceCaches::default();
         caches.begin_map(bsp.faces.len());
-        // The cached poly must equal a direct face_world_poly reconstruction
+        // The cached bounds must equal a direct face_world_poly reconstruction
         // (face_world_poly walks the BSP edge tables, so this — not the helper's
         // literal `poly` used for lightmap math — is the geometry the loop sees).
         let mut direct = Vec::new();
         assert!(face_world_poly(&bsp, &face, &mut direct));
-        assert_eq!(caches.geom(&bsp, 0, &face), Some(&direct[..]));
-        assert_eq!(caches.geom(&bsp, 0, &face), Some(&direct[..]), "the cached one");
+        let expected = super::super::light::surface_extents(&bsp.texinfo[face.texinfo as usize], &direct);
+        assert_eq!(caches.geom(&bsp, 0, &face), expected);
+        assert_eq!(caches.geom(&bsp, 0, &face), expected, "the cached one");
         assert_eq!(caches.geom(&bsp, bsp.faces.len(), &face), None, "no slot past the map's faces");
         // A different world: begin_map empties it, and face 0 is B's.
         let (mut bsp_b, face_b, _polyb) = two_style_face_bsp([0, 255, 255, 255], 50, 50);
@@ -2382,6 +2353,7 @@ mod tests {
         caches.begin_map(bsp_b.faces.len());
         let mut direct_b = Vec::new();
         assert!(face_world_poly(&bsp_b, &face_b, &mut direct_b));
-        assert_eq!(caches.geom(&bsp_b, 0, &face_b), Some(&direct_b[..]));
+        let expected = super::super::light::surface_extents(&bsp_b.texinfo[face_b.texinfo as usize], &direct_b);
+        assert_eq!(caches.geom(&bsp_b, 0, &face_b), expected);
     }
 }

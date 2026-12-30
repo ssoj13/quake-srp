@@ -34,8 +34,9 @@
 
 use super::band::Band;
 use super::edge::{frustum_planes, view_edges};
+use super::raster::c_ftoi;
 use super::{Frame, Projection};
-use crate::math::{ROLL, Vec3, add, angle_vectors, c_ftoi, dot, inverse, normalize, scale, sub};
+use crate::math::{ROLL, Vec3, add, angle_vectors, c_ftoi_half, dot, inverse, normalize, scale, sub};
 #[cfg(not(feature = "std"))]
 use crate::prelude::*;
 use crate::spr::{
@@ -220,12 +221,13 @@ fn sprite_frame(sprite: &Sprite, frame: usize, time: f32) -> Option<&SpriteFrame
 fn clip_sprite_face(input: &[Vec3], plane: &(Vec3, f32), out: &mut Vec<Vec3>) {
     out.clear();
     let (normal, clipdist) = *plane;
-    let dists: Vec<f32> = input.iter().map(|&p| dot(p, normal) - clipdist).collect();
-    let n = input.len();
-    for i in 0..n {
-        // The winding wraps: the point after the last is the first.
-        let (p, next) = (input[i], input[(i + 1) % n]);
-        let (d, dnext) = (dists[i], dists[(i + 1) % n]);
+    let Some(&first) = input.first() else { return };
+    // Carry the next distance instead of allocating a vector per plane.
+    let mut distance = dot(first, normal) - clipdist;
+    for (&p, &next) in input.iter().zip(input[1..].iter().chain(&input[..1])) {
+        let d = distance;
+        let dnext = dot(next, normal) - clipdist;
+        distance = dnext;
         if d >= 0.0 {
             out.push(p);
         }
@@ -293,9 +295,7 @@ impl Gradients {
         // `(fixed16_t)(DotProduct (p_temp1, axis) * 0x10000 + 0.5)` (the 0.5
         // a double), less `-(size >> 1) << 16`: texel 0 is half the frame
         // left of (above) the entity's origin.
-        let adjust = |axis: Vec3, size: i32| {
-            c_ftoi(f64::from(dot(p_temp1, axis) * 65536.0) + 0.5).wrapping_sub(-(size >> 1) << 16)
-        };
+        let adjust = |axis: Vec3, size: i32| c_ftoi_half(dot(p_temp1, axis) * 65536.0).wrapping_sub(-(size >> 1) << 16);
         Gradients {
             sdivzstepu,
             tdivzstepu,
@@ -389,14 +389,14 @@ impl<'a> SpriteDraw<'a> {
         let Some((prow, zrow)) = usize::try_from(sp.v).ok().and_then(|v| band.span(0, v, w)) else { return };
         let (sdivz8stepu, tdivz8stepu, zi8stepu) = (g.sdivzstepu * 8.0, g.tdivzstepu * 8.0, g.zistepu * 8.0);
         // We count on FP exceptions being turned off to avoid range problems.
-        let izistep = c_ftoi(f64::from(g.zistepu * 32768.0 * 65536.0));
+        let izistep = c_ftoi(g.zistepu * 32768.0 * 65536.0);
         let (du, dv) = (sp.u as f32, sp.v as f32);
         let mut sdivz = g.sdivzorigin + dv * g.sdivzstepv + du * g.sdivzstepu;
         let mut tdivz = g.tdivzorigin + dv * g.tdivzstepv + du * g.tdivzstepu;
         let mut zi = g.ziorigin + dv * g.zistepv + du * g.zistepu;
         // Prescale to 16.16 fixed-point.
         let mut z = 65536.0 / zi;
-        let mut izi = c_ftoi(f64::from(zi * 32768.0 * 65536.0));
+        let mut izi = c_ftoi(zi * 32768.0 * 65536.0);
         let clamp = |x: i32, lo: i32, hi: i32| {
             if x > hi {
                 hi
@@ -406,7 +406,7 @@ impl<'a> SpriteDraw<'a> {
                 x
             }
         };
-        let fix = |divz: f32, z: f32, adjust: i32| c_ftoi(f64::from(divz * z)).wrapping_add(adjust);
+        let fix = |divz: f32, z: f32, adjust: i32| c_ftoi(divz * z).wrapping_add(adjust);
         let mut s = clamp(fix(sdivz, z, g.sadjust), 0, g.bbextents);
         let mut t = clamp(fix(tdivz, z, g.tadjust), 0, g.bbextentt);
         let (mut sstep, mut tstep) = (0i32, 0i32);
@@ -506,20 +506,18 @@ fn setup_sprite(
         }
     }
     // Into view space, and projected.
-    let mut pverts: Vec<EmitPoint> = winding
-        .iter()
-        .map(|&p| {
-            let mut transformed = view.transform(sub(p, view.origin));
-            if transformed[2] < NEAR_CLIP {
-                transformed[2] = NEAR_CLIP;
-            }
-            let zi = 1.0 / transformed[2];
-            EmitPoint {
-                u: view.xcenter + view.xscale * zi * transformed[0],
-                v: view.ycenter - view.yscale * zi * transformed[1],
-            }
-        })
-        .collect();
+    let mut pverts = Vec::with_capacity(winding.len() + 1);
+    pverts.extend(winding.iter().map(|&p| {
+        let mut transformed = view.transform(sub(p, view.origin));
+        if transformed[2] < NEAR_CLIP {
+            transformed[2] = NEAR_CLIP;
+        }
+        let zi = 1.0 / transformed[2];
+        EmitPoint {
+            u: view.xcenter + view.xscale * zi * transformed[0],
+            v: view.ycenter - view.yscale * zi * transformed[1],
+        }
+    }));
     pverts.push(pverts[0]);
     Some(pverts)
 }
@@ -563,13 +561,13 @@ fn scan_spans(view: &SpriteView, pverts: &[EmitPoint]) -> Option<Vec<SSpan>> {
     // (16.16, ceil'd by adding just under one) and the step a row.
     let edge = |uvert: f32, vvert: f32, unext: f32, vnext: f32, vtop: f32| {
         let slope = (unext - uvert) / (vnext - vvert);
-        let u_step = c_ftoi(f64::from(slope * 65536.0));
-        let u = c_ftoi(f64::from((uvert + slope * (vtop - vvert)) * 65536.0)).wrapping_add(0x10000 - 1);
+        let u_step = c_ftoi(slope * 65536.0);
+        let u = c_ftoi((uvert + slope * (vtop - vvert)) * 65536.0).wrapping_add(0x10000 - 1);
         (u, u_step)
     };
 
     // D_SpriteScanLeftEdge
-    let mut spans: Vec<SSpan> = Vec::new();
+    let mut spans = Vec::with_capacity((ymax.ceil() - ymin.ceil()) as usize);
     let mut i = if minindex == 0 { nump } else { minindex };
     let lmaxindex = if maxindex == 0 { nump } else { maxindex };
     let mut vtop = pverts[i].v.ceil();

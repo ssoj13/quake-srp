@@ -5,7 +5,7 @@
 //! `WinQuake/r_light.c` — `R_MarkLights`, `R_LightPoint`; `WinQuake/model.c` —
 //! `CalcSurfaceExtents`.
 
-use super::surf::face_world_poly;
+use super::surf::face_points;
 use super::torch::FaceTorches;
 use crate::bsp::Bsp;
 use crate::math::{Vec3, dot};
@@ -317,22 +317,25 @@ fn add_dynamic_lights(
             v
         });
 
-        for t in 0..lmh {
-            // C: `td = local[1] - t*16;` into an int (truncation), then abs.
-            let td = ((local1 - (t * 16) as f32) as i32).abs();
-            // Every estimate below is at least td.
+        // The horizontal offsets are identical on every row. Quake's
+        // standard 256-unit faces fit 17 samples. Wider custom faces use
+        // the same calculation beyond that fixed-size scratch.
+        let distance_s = |s: usize| ((local0 - (s * 16) as f32) as i32).unsigned_abs();
+        let mut distances = [0u32; 17];
+        for (s, sd) in distances.iter_mut().take(lmw).enumerate() {
+            *sd = distance_s(s);
+        }
+        for (t, row) in buffer.chunks_mut(lmw).take(lmh).enumerate() {
+            let td = ((local1 - (t * 16) as f32) as i32).unsigned_abs();
             if td as f32 >= reach {
                 continue;
             }
-            for s in 0..lmw {
-                let sd = ((local0 - (s * 16) as f32) as i32).abs();
+            for (s, cell) in row.iter_mut().enumerate() {
+                let sd = distances.get(s).copied().unwrap_or_else(|| distance_s(s));
                 let dist2 = if sd > td { sd + (td >> 1) } else { td + (sd >> 1) } as f32;
                 if dist2 < reach {
-                    let idx = t * lmw + s;
-                    if let Some(cell) = buffer.get_mut(idx) {
-                        // C: `blocklights[i] += (rad - dist)*256;` (unsigned).
-                        *cell += ((rad - dist2) * 256.0) as u32 as f32 / 256.0;
-                    }
+                    // C: `blocklights[i] += (rad - dist)*256;` (unsigned).
+                    *cell += ((rad - dist2) * 256.0) as u32 as f32 / 256.0;
                 }
             }
         }
@@ -525,6 +528,25 @@ pub(super) fn face_lightmap_with<'a>(
         return None;
     }
 
+    let bounds = surface_extents(ti, world_poly)?;
+    face_lightmap_at(bsp, face, bounds, light_styles, torches, dlights, dlightbits)
+}
+
+pub(super) type FaceExtents = ([i32; 2], [i32; 2]);
+
+pub(super) fn face_lightmap_at<'a>(
+    bsp: &'a Bsp,
+    face: &crate::bsp::DFace,
+    (texmins, extent): FaceExtents,
+    light_styles: &[f32; LIGHTSTYLES],
+    torches: FaceTorches,
+    dlights: &[crate::dlight::DynamicLight],
+    dlightbits: u32,
+) -> Option<LightMap<'a>> {
+    let ti = bsp.texinfo.get(usize::try_from(face.texinfo).ok()?)?;
+    if bsp.lighting.is_empty() || ti.flags & crate::bsp::TEX_SPECIAL != 0 {
+        return None;
+    }
     // A NORMAL wall with no light samples (`lightofs < 0`: the light tool found
     // nothing reaching it — hundreds of such faces per id map) is BLACK, not
     // fullbright: `R_BuildLightMap` clears the block to the ambient
@@ -533,7 +555,6 @@ pub(super) fn face_lightmap_with<'a>(
     // then inverts — so 0 is colormap row 63. We build that zero base, plus the
     // lights that reach the face.
     if face.lightofs < 0 {
-        let (texmins, extent) = surface_extents(ti, world_poly)?;
         let lmw = (extent[0] / 16 + 1) as usize;
         let lmh = (extent[1] / 16 + 1) as usize;
         let count = lmw.checked_mul(lmh)?;
@@ -550,8 +571,6 @@ pub(super) fn face_lightmap_with<'a>(
         let luxels = Luxels::Owned(lit.unwrap_or_else(|| vec![0.0; count]));
         return Some(LightMap { luxels, lmw, lmh, texmins: texmins_f });
     }
-
-    let (texmins, extent) = surface_extents(ti, world_poly)?;
 
     // Luxel grid dimensions: one luxel per 16-unit block, plus one.
     let lmw = (extent[0] / 16 + 1) as usize;
@@ -596,9 +615,19 @@ pub(super) fn surface_extents(ti: &crate::bsp::TexInfo, world_poly: &[Vec3]) -> 
     if world_poly.len() < 3 {
         return None;
     }
+    projected_bounds(ti, world_poly.iter().copied().map(Some))
+}
+
+pub(super) fn face_extents(bsp: &Bsp, face: &crate::bsp::DFace) -> Option<FaceExtents> {
+    let ti = bsp.texinfo.get(usize::try_from(face.texinfo).ok()?)?;
+    projected_bounds(ti, face_points(bsp, face)?)
+}
+
+fn projected_bounds(ti: &crate::bsp::TexInfo, points: impl Iterator<Item = Option<Vec3>>) -> Option<FaceExtents> {
     let mut mins = [f32::INFINITY; 2];
     let mut maxs = [f32::NEG_INFINITY; 2];
-    for p in world_poly {
+    for point in points {
+        let p = point?;
         for j in 0..2 {
             let val = p[0] * ti.vecs[j][0] + p[1] * ti.vecs[j][1] + p[2] * ti.vecs[j][2] + ti.vecs[j][3];
             if val < mins[j] {
@@ -745,7 +774,6 @@ fn light_point_check_node(
     use crate::bsp::TEX_SPECIAL;
     let first = node.firstface as usize;
     let count = node.numfaces as usize;
-    let mut world_poly: Vec<Vec3> = Vec::new();
     for face_index in first..first.saturating_add(count) {
         let face = match bsp.faces.get(face_index) {
             Some(f) => f,
@@ -766,10 +794,7 @@ fn light_point_check_node(
 
         // Need the surface extents (texmins/extent) to test the bounds, exactly
         // as `RecursiveLightPoint` uses surf->texturemins / surf->extents.
-        if !face_world_poly(bsp, face, &mut world_poly) {
-            continue;
-        }
-        let (texmins, extent) = match surface_extents(ti, &world_poly) {
+        let (texmins, extent) = match face_extents(bsp, face) {
             Some(v) => v,
             None => continue,
         };
@@ -800,8 +825,8 @@ fn light_point_check_node(
             Err(_) => return Some((0.0, None)),
         };
         // Luxel coordinate within the block (C `ds>>4`, `dt>>4`; ds,dt >= 0 here).
-        let lx = ((ds >> 4) as i64).clamp(0, lmw as i64 - 1) as usize;
-        let ly = ((dt >> 4) as i64).clamp(0, lmh as i64 - 1) as usize;
+        let lx = (ds >> 4) as usize;
+        let ly = (dt >> 4) as usize;
         let luxel = ly * lmw + lx;
 
         // Sum each active style's luxel, scaled by its light-style value. The C
@@ -862,6 +887,7 @@ pub(super) fn any_dlight_reaches(
     face: &crate::bsp::DFace,
     dlights: &[crate::dlight::DynamicLight],
     dlightbits: u32,
+    mut bounds: impl FnMut() -> Option<FaceExtents>,
 ) -> bool {
     if dlights.is_empty() || dlightbits == 0 {
         return false;
@@ -879,38 +905,7 @@ pub(super) fn any_dlight_reaches(
     // (conservative). Computed LAZILY, only when the first masked light passes
     // the plane test: the common "a light is live somewhere, none near this
     // face's node" frame pays only the mask check, no edge walk.
-    let compute_bounds = || -> Option<[f32; 4]> {
-        let ti = texinfo?;
-        let mut smin = f32::MAX;
-        let mut smax = f32::MIN;
-        let mut tmin = f32::MAX;
-        let mut tmax = f32::MIN;
-        let firstedge = face.firstedge as i64;
-        if firstedge < 0 || face.numedges < 3 {
-            return None;
-        }
-        for i in 0..face.numedges as i64 {
-            let se_index: usize = (firstedge + i).try_into().ok()?;
-            let &se = bsp.surfedges.get(se_index)?;
-            let (edge_index, slot): (usize, usize) =
-                if se >= 0 { (se as usize, 0) } else { ((se as i64).checked_neg()? as usize, 1) };
-            let vid = *bsp.edges.get(edge_index)?.v.get(slot)? as usize;
-            let p = bsp.vertexes.get(vid)?.point;
-            let s = p[0] * ti.vecs[0][0] + p[1] * ti.vecs[0][1] + p[2] * ti.vecs[0][2] + ti.vecs[0][3];
-            let t = p[0] * ti.vecs[1][0] + p[1] * ti.vecs[1][1] + p[2] * ti.vecs[1][2] + ti.vecs[1][3];
-            smin = smin.min(s);
-            smax = smax.max(s);
-            tmin = tmin.min(t);
-            tmax = tmax.max(t);
-        }
-        Some([
-            (smin / 16.0).floor() * 16.0,
-            (smax / 16.0).ceil() * 16.0,
-            (tmin / 16.0).floor() * 16.0,
-            (tmax / 16.0).ceil() * 16.0,
-        ])
-    };
-    let mut bounds: Option<Option<[f32; 4]>> = None;
+    let mut cached_bounds = None;
 
     // The same projection helper for the light's impact point.
     let project = |p: [f32; 3], v: &[f32; 4]| p[0] * v[0] + p[1] * v[1] + p[2] * v[2] + v[3];
@@ -925,8 +920,8 @@ pub(super) fn any_dlight_reaches(
         if rad < dl.minlight {
             continue;
         }
-        let b = *bounds.get_or_insert_with(compute_bounds);
-        let (Some([smin, smax, tmin, tmax]), Some(ti)) = (b, texinfo) else {
+        let b = *cached_bounds.get_or_insert_with(&mut bounds);
+        let (Some(([s, t], [w, h])), Some(ti)) = (b, texinfo) else {
             return true; // plane reached; no extent info -> conservative
         };
         // Project the light onto the plane and into texture space, then measure
@@ -935,8 +930,8 @@ pub(super) fn any_dlight_reaches(
             [dl.origin[0] - normal[0] * dist, dl.origin[1] - normal[1] * dist, dl.origin[2] - normal[2] * dist];
         let ls = project(impact, &ti.vecs[0]);
         let lt = project(impact, &ti.vecs[1]);
-        let sd = (smin - ls).max(ls - smax).max(0.0);
-        let td = (tmin - lt).max(lt - tmax).max(0.0);
+        let sd = (s as f32 - ls).max(ls - (s as f32 + w as f32)).max(0.0);
+        let td = (t as f32 - lt).max(lt - (t as f32 + h as f32)).max(0.0);
         let dist2 = if sd > td { sd + td * 0.5 } else { td + sd * 0.5 };
         if dist2 - 2.0 < rad - dl.minlight {
             return true;
@@ -1077,6 +1072,10 @@ mod tests {
     use crate::render::{Camera, Image, Scene, demo_room};
 
     // -- Lightmap: surface extents / luxel math ----------------------------
+
+    fn any_dlight_reaches(bsp: &Bsp, face: &crate::bsp::DFace, lights: &[DynamicLight], bits: u32) -> bool {
+        super::any_dlight_reaches(bsp, face, lights, bits, || face_extents(bsp, face))
+    }
 
     /// An axis-aligned texinfo: s along world X, t along world Y, no offset.
     fn axis_texinfo() -> crate::bsp::TexInfo {

@@ -53,7 +53,7 @@ use super::world::{self, face_grads};
 use super::xray::{XrayModel, XrayOptions, XrayPaint, XraySpan, XraySurface, XrayView};
 use super::{Frame, Projection, ViewGeom};
 use crate::bsp::MipTex;
-use crate::bsp::{Bsp, CONTENTS_SOLID, DFace, TexInfo};
+use crate::bsp::{Bsp, CONTENTS_SOLID, TexInfo};
 use crate::math::{Vec3, dot, normalize, sub};
 #[cfg(not(feature = "std"))]
 use crate::prelude::*;
@@ -212,8 +212,6 @@ struct BEdge {
 struct ClipPlane {
     normal: Vec3,
     dist: f32,
-    leftedge: bool,
-    rightedge: bool,
 }
 
 /// One model in the frame's edge list: the world (entity 0), an inline brush
@@ -261,6 +259,8 @@ pub(super) struct EdgeState {
     leaf_key: Vec<i32>,
     face_visframe: Vec<u32>,
     cachededgeoffset: Vec<u32>,
+    /// Sky/liquid classification per world texinfo, shared by many faces.
+    texture_flags: Vec<u8>,
     /// `r_draw.c`'s statics: where the last clipped edges left and entered the
     /// view's left and right sides. Never reset — a face whose edge that would
     /// set one is skipped (cached) reuses an earlier face's (id's quirk).
@@ -332,6 +332,8 @@ pub(super) struct EdgeState {
     row_spans: Vec<u32>,
     /// Span buffers handed back by drawn frames ([`EdgeState::recycle`]).
     spare_spans: Vec<(Vec<ESpan>, Vec<u32>)>,
+    /// Recycled only by views that need per-pixel fallback materials.
+    spare_grads: Vec<PolyGrads>,
     newedges: Vec<u32>,
     bedges: Vec<BEdge>,
     dlight_bits: Vec<u32>,
@@ -364,6 +366,7 @@ impl EdgeState {
         leaf_key: Vec::new(),
         face_visframe: Vec::new(),
         cachededgeoffset: Vec::new(),
+        texture_flags: Vec::new(),
         leftenter: [0.0; 3],
         leftexit: [0.0; 3],
         rightenter: [0.0; 3],
@@ -391,7 +394,7 @@ impl EdgeState {
         r_origin: [0.0; 3],
         modelorg: [0.0; 3],
         screenedge: [[0.0; 3]; 4],
-        clip: [ClipPlane { normal: [0.0; 3], dist: 0.0, leftedge: false, rightedge: false }; 4],
+        clip: [ClipPlane { normal: [0.0; 3], dist: 0.0 }; 4],
         frustum_indexes: [[0; 6]; 4],
         insubmodel: false,
         currententity: 0,
@@ -421,6 +424,7 @@ impl EdgeState {
         spans: Vec::new(),
         row_spans: Vec::new(),
         spare_spans: Vec::new(),
+        spare_grads: Vec::new(),
         newedges: Vec::new(),
         bedges: Vec::new(),
         dlight_bits: Vec::new(),
@@ -688,6 +692,7 @@ impl EdgeState {
         self.leaf_key = vec![0; bsp.leafs.len()];
         self.face_visframe = vec![0; bsp.faces.len()];
         self.cachededgeoffset = vec![0; bsp.edges.len()];
+        self.texture_flags = bsp.texinfo.iter().map(|ti| texture_flags(bsp, ti)).collect();
         // Mod_SetParent (loadmodel->nodes, NULL), iteratively.
         let root = bsp.models.first().and_then(|m| m.headnode.first().copied()).unwrap_or(0);
         let mut stack: Vec<(i32, i32)> = vec![(root, -1)];
@@ -743,10 +748,6 @@ impl EdgeState {
         self.r_origin = cam.pos;
         self.modelorg = cam.pos;
         self.screenedge = view_edges(&frame.geom, &proj);
-        for (i, c) in self.clip.iter_mut().enumerate() {
-            c.leftedge = i == 0;
-            c.rightedge = i == 1;
-        }
         self.transform_frustum();
         // R_SetUpFrustumIndexes
         for i in 0..4 {
@@ -854,6 +855,9 @@ impl EdgeState {
     /// Take back a drawn frame's span buffers for the next one.
     pub(super) fn recycle(&mut self, world: WorldDraw) {
         self.spare_spans.push((world.spans, world.rows));
+        if world.fallback_grads.capacity() > self.spare_grads.capacity() {
+            self.spare_grads = world.fallback_grads;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -982,28 +986,6 @@ impl EdgeState {
     // r_draw.c: faces to edges
     // -----------------------------------------------------------------------
 
-    /// The clip-plane chain for `clipflags` (`view_clipplanes[i].next`): the
-    /// set planes, lowest first.
-    fn clip_chain(clipflags: u32) -> ([u8; 4], usize) {
-        let mut chain = [0u8; 4];
-        let mut n = 0;
-        for i in 0..4u8 {
-            if clipflags & (1 << i) != 0 {
-                chain[n] = i;
-                n += 1;
-            }
-        }
-        (chain, n)
-    }
-
-    /// `view_clipplanes[1].next`: the chain after the right plane.
-    fn after_right(chain: &[u8]) -> &[u8] {
-        match chain.iter().position(|&p| p == 1) {
-            Some(k) => &chain[k + 1..],
-            None => &[],
-        }
-    }
-
     /// Transform and project a vertex as `R_EmitEdge` does: `(u, v, 1/z)`.
     #[inline]
     fn project(&self, p: Vec3) -> (f32, f32, f32) {
@@ -1127,11 +1109,13 @@ impl EdgeState {
         }
     }
 
-    /// `R_ClipEdge`: clip `pv0 -> pv1` against the planes of `chain`, noting
-    /// where it leaves and enters the left and right sides, then emit it.
-    fn clip_edge(&mut self, mut pv0: Vec3, mut pv1: Vec3, chain: &[u8]) {
-        for &pi in chain {
-            let clip = self.clip[pi as usize];
+    /// `R_ClipEdge`: visit the set planes lowest first, in id's chain order.
+    /// Planes 0 and 1 clip the left and right edges respectively.
+    fn clip_edge(&mut self, mut pv0: Vec3, mut pv1: Vec3, mut clipflags: u32) {
+        while clipflags != 0 {
+            let pi = clipflags.trailing_zeros() as usize;
+            clipflags &= clipflags - 1;
+            let clip = self.clip[pi];
             let d0 = dot(pv0, clip.normal) - clip.dist;
             let d1 = dot(pv1, clip.normal) - clip.dist;
             let lerp = |f: f32| {
@@ -1145,10 +1129,10 @@ impl EdgeState {
                 // only point 1 is clipped; we don't cache clipped edges
                 self.cacheoffset = NOT_CACHEABLE;
                 let clipvert = lerp(d0 / (d0 - d1));
-                if clip.leftedge {
+                if pi == 0 {
                     self.r_leftclipped = true;
                     self.leftexit = clipvert;
-                } else if clip.rightedge {
+                } else if pi == 1 {
                     self.r_rightclipped = true;
                     self.rightexit = clipvert;
                 }
@@ -1168,10 +1152,10 @@ impl EdgeState {
             // we don't cache partially clipped edges
             self.cacheoffset = NOT_CACHEABLE;
             let clipvert = lerp(d0 / (d0 - d1));
-            if clip.leftedge {
+            if pi == 0 {
                 self.r_leftclipped = true;
                 self.leftenter = clipvert;
-            } else if clip.rightedge {
+            } else if pi == 1 {
                 self.r_rightclipped = true;
                 self.rightenter = clipvert;
             }
@@ -1212,8 +1196,6 @@ impl EdgeState {
         if usize::try_from(face.planenum).ok().and_then(|p| bsp.planes.get(p)).is_none() {
             return;
         }
-        let (chain, nchain) = Self::clip_chain(clipflags);
-        let chain = &chain[..nchain];
         self.r_emitted = false;
         self.r_nearzi = 0.0;
         self.r_nearzionly = false;
@@ -1252,17 +1234,21 @@ impl EdgeState {
             };
             // assume it's cacheable
             self.cacheoffset = self.edges.len() as u32 - FIRST_EDGE;
-            self.r_leftclipped = false;
-            self.r_rightclipped = false;
-            self.clip_edge(p0, p1, chain);
+            if clipflags == 0 {
+                self.emit_edge(p0, p1);
+            } else {
+                self.r_leftclipped = false;
+                self.r_rightclipped = false;
+                self.clip_edge(p0, p1, clipflags);
+                self.makeleftedge |= self.r_leftclipped;
+                self.makerightedge |= self.r_rightclipped;
+            }
             if world_edges {
                 self.cachededgeoffset[ei] = self.cacheoffset;
             }
-            self.makeleftedge |= self.r_leftclipped;
-            self.makerightedge |= self.r_rightclipped;
             self.r_lastvertvalid = true;
         }
-        self.finish_face(chain);
+        self.finish_face(clipflags);
         if !self.r_emitted {
             return;
         }
@@ -1273,18 +1259,18 @@ impl EdgeState {
 
     /// The end of `R_RenderFace` / `R_RenderBmodelFace`: the extra edge along
     /// the left side, and the right side's `1/z`.
-    fn finish_face(&mut self, chain: &[u8]) {
+    fn finish_face(&mut self, clipflags: u32) {
         self.r_pedge_owner = NONE; // the dummy `tedge`
         if self.makeleftedge {
             self.r_lastvertvalid = false;
             let (a, b) = (self.leftexit, self.leftenter);
-            self.clip_edge(a, b, chain.get(1..).unwrap_or(&[]));
+            self.clip_edge(a, b, clipflags & !1);
         }
         if self.makerightedge {
             self.r_lastvertvalid = false;
             self.r_nearzionly = true;
             let (a, b) = (self.rightexit, self.rightenter);
-            self.clip_edge(a, b, Self::after_right(chain));
+            self.clip_edge(a, b, clipflags & !3);
         }
     }
 
@@ -1298,7 +1284,15 @@ impl EdgeState {
         let d_zistepu = p_normal[0] * self.xscaleinv * distinv;
         let d_zistepv = -p_normal[1] * self.yscaleinv * distinv;
         let d_ziorigin = p_normal[2] * distinv - self.xcenter * d_zistepu - self.ycenter * d_zistepv;
-        let flags = face_flags(bsp, face);
+        let ti = face.texinfo as usize;
+        let mut flags = if self.currententity == 0 {
+            self.texture_flags.get(ti).copied().unwrap_or(0)
+        } else {
+            bsp.texinfo.get(ti).map_or(0, |t| texture_flags(bsp, t))
+        };
+        if face.side != 0 {
+            flags |= SURF_PLANEBACK;
+        }
         self.surfs.push(Surf {
             next: 0,
             prev: 0,
@@ -1357,23 +1351,14 @@ impl FacePass<'_, '_, '_> {
     }
 }
 
-/// `Mod_LoadFaces`' flags for a face: `SURF_PLANEBACK`, and `SURF_DRAWSKY` /
-/// `SURF_DRAWTURB` from its texture's name.
-fn face_flags(bsp: &Bsp, face: &DFace) -> u8 {
-    let mut flags = if face.side != 0 { SURF_PLANEBACK } else { 0 };
-    let kind = usize::try_from(face.texinfo)
-        .ok()
-        .and_then(|t| bsp.texinfo.get(t))
-        .and_then(|ti| usize::try_from(ti.miptex).ok())
-        .and_then(|m| bsp.textures.get(m))
-        .and_then(|t| t.as_ref())
-        .map(|mt| classify_surface(&mt.name));
-    match kind {
-        Some(SurfKind::Sky) => flags |= SURF_DRAWSKY,
-        Some(SurfKind::Turb) => flags |= SURF_DRAWTURB,
-        _ => {}
+/// `Mod_LoadFaces`' material flags depend on the base texture's name.
+fn texture_flags(bsp: &Bsp, ti: &TexInfo) -> u8 {
+    let Some(Some(mt)) = bsp.textures.get(ti.miptex as usize) else { return 0 };
+    match classify_surface(&mt.name) {
+        SurfKind::Sky => SURF_DRAWSKY,
+        SurfKind::Turb => SURF_DRAWTURB,
+        SurfKind::Normal => 0,
     }
-    flags
 }
 
 impl EdgeState {
@@ -1663,8 +1648,6 @@ impl EdgeState {
     /// bad plane index never gets here: [`Self::front_faces`] drops it.)
     fn render_bmodel_face(&mut self, bsp: &Bsp, pedges: u32, fi: usize) {
         self.r_pedge_owner = NONE; // the dummy `tedge`
-        let (chain, nchain) = Self::clip_chain(self.r_clipflags);
-        let chain = &chain[..nchain];
         self.r_emitted = false;
         self.r_nearzi = 0.0;
         self.r_nearzionly = false;
@@ -1676,12 +1659,12 @@ impl EdgeState {
             let e = self.bedges[p as usize];
             self.r_leftclipped = false;
             self.r_rightclipped = false;
-            self.clip_edge(e.v[0], e.v[1], chain);
+            self.clip_edge(e.v[0], e.v[1], self.r_clipflags);
             self.makeleftedge |= self.r_leftclipped;
             self.makerightedge |= self.r_rightclipped;
             p = e.pnext;
         }
-        self.finish_face(chain);
+        self.finish_face(self.r_clipflags);
         if !self.r_emitted {
             return;
         }
@@ -2059,6 +2042,8 @@ impl EdgeState {
         let pass = FacePass { frame, sview: &sview, gview, world_eye, mipview: &mipview, ents, bits, light_dir, clear };
         let mut faces = 0u64;
         let mut surfs = Vec::with_capacity(self.surfs.len());
+        let mut fallback_grads = core::mem::take(&mut self.spare_grads);
+        fallback_grads.clear();
         if self.xray.capture {
             self.xray_grads.clear();
             self.xray_grads.resize(self.surfs.len(), None);
@@ -2082,7 +2067,7 @@ impl EdgeState {
                     if self.xray.capture {
                         self.xray_grads[si] = pass.port_grads(&s);
                     }
-                    self.prepare_face(&s, &pass, caches, jobs, prof)
+                    self.prepare_face(&s, &pass, caches, jobs, prof, &mut fallback_grads)
                 };
                 (paint, [s.d_ziorigin, s.d_zistepu, s.d_zistepv])
             };
@@ -2098,6 +2083,7 @@ impl EdgeState {
         }
         WorldDraw {
             surfs,
+            fallback_grads,
             spans: core::mem::take(&mut self.spans),
             rows: core::mem::take(&mut self.row_spans),
             w: self.w,
@@ -2119,6 +2105,7 @@ impl EdgeState {
         caches: &mut SurfaceCaches,
         jobs: &mut Vec<BakeJob<'a>>,
         prof: &mut Profiler,
+        fallback_grads: &mut Vec<PolyGrads>,
     ) -> Paint<'a> {
         let FacePass { frame, mipview, ents, bits, light_dir, clear, .. } = *pass;
         let scene = frame.scene;
@@ -2169,7 +2156,12 @@ impl EdgeState {
         };
         // The port's fallbacks for a face with no surface block (never id's
         // data) draw per pixel from analytic gradients in f64.
-        let port_grads = || pass.port_grads(s);
+        let mut port_grads = || {
+            let grads = pass.port_grads(s)?;
+            let index = fallback_grads.len();
+            fallback_grads.push(grads);
+            Some(index)
+        };
         let turbulent = s.flags & SURF_DRAWTURB != 0;
         let cached = |vecs: &[[f32; 4]; 2], block: SurfBlock, job| {
             // The block is the face's `extents >> mip` texels from
@@ -2184,11 +2176,16 @@ impl EdgeState {
             };
             Paint::Cached { grads: calc_gradients(&gview, transformed_modelorg, face, zi), block, job }
         };
-        // No dynamic lights marked on this world face. A warm block can
+        // The BSP marks every face stored on a straddled node. Test the
+        // actual extent once for both caches, including distant marked faces.
+        let dlit = !turbulent
+            && face_bits != 0
+            && any_dlight_reaches(bsp, face, e.dlights, face_bits, || caches.geom(bsp, fi, face));
+        // No dynamic lights reach this world face. A warm block can
         // skip the entire lightmap lookup, except for debug views and stats.
         #[cfg(not(feature = "std"))]
         if s.ent == 0
-            && face_bits == 0
+            && !dlit
             && !turbulent
             && self.xray.lightmaps.is_none()
             && !prof.active()
@@ -2205,7 +2202,7 @@ impl EdgeState {
         let lightmap: Option<LightMap> = if turbulent {
             None
         } else if s.ent == 0 {
-            caches.world_lightmap(bsp, fi, face, light_styles, torches, e.dlights, face_bits)
+            caches.world_lightmap(bsp, fi, face, light_styles, torches, e.dlights, if dlit { face_bits } else { 0 })
         } else if face_world_poly(bsp, face, &mut self.poly) {
             prof.add(|st| st.sub_lm_builds += 1);
             face_lightmap_with(bsp, face, &self.poly, light_styles, torches, e.dlights, face_bits)
@@ -2241,7 +2238,7 @@ impl EdgeState {
                             colormap,
                             light_styles,
                             torches,
-                            dlit: any_dlight_reaches(bsp, face, e.dlights, face_bits),
+                            dlit,
                             // D_MipLevelForScale on the surface's nearest 1/z
                             mip: ti.map_or(0, |t| mipview.level_for_nearzi(s.nearzi, t)),
                         },
@@ -2322,7 +2319,7 @@ impl EdgeState {
                     (XrayPaint::Cached, Some(block.mip), Some((block.bw, block.bh)), job.is_some(), port())
                 }
                 Paint::Texels { grads, .. } | Paint::Flat { grads, .. } => {
-                    (XrayPaint::PerPixel, None, None, false, Some(grads.xray(0)))
+                    (XrayPaint::PerPixel, None, None, false, Some(world.fallback_grads[*grads].xray(0)))
                 }
             };
             out.surfaces.push(Some(XraySurface {
@@ -2438,6 +2435,7 @@ impl WorldDraw<'_> {
                         span_cached(row, u, v, grads, texels, block.bw, block.bh, persp);
                     }
                     Paint::Texels { grads, texture, shade, lightmap } => {
+                        let grads = &self.fallback_grads[*grads];
                         let sp = span_at(grads, u, v);
                         let tiled = cfg!(not(feature = "std"))
                             && persp != super::raster::PerspSpan::Exact
@@ -2451,6 +2449,7 @@ impl WorldDraw<'_> {
                         }
                     }
                     Paint::Flat { grads, colour, shade, lightmap } => {
+                        let grads = &self.fallback_grads[*grads];
                         span_tex(
                             row,
                             &span_at(grads, u, v),
@@ -2555,10 +2554,10 @@ enum Paint<'a> {
     Cached { grads: SurfGrads, block: SurfBlock, job: Option<usize> },
     /// A wall with no block, lit per pixel (no colormap, or a block past the
     /// size cap — never in id's maps).
-    Texels { grads: PolyGrads, texture: Option<&'a MipTex>, shade: f32, lightmap: Option<LightMap<'a>> },
+    Texels { grads: usize, texture: Option<&'a MipTex>, shade: f32, lightmap: Option<LightMap<'a>> },
     /// The port's flat colour for a textureless face with a lightmap (test
     /// maps): a 1x1 texture of that colour, lit.
-    Flat { grads: PolyGrads, colour: u8, shade: f32, lightmap: LightMap<'a> },
+    Flat { grads: usize, colour: u8, shade: f32, lightmap: LightMap<'a> },
 }
 
 /// One surface ready for the bands: its paint, its `1/z` plane
@@ -2576,6 +2575,9 @@ struct SurfDraw<'a> {
 /// the edge state's, `None` for one without a span).
 pub(super) struct WorldDraw<'a> {
     surfs: Vec<Option<SurfDraw<'a>>>,
+    /// Only Texels and Flat use f64 gradients. Keep them out of every
+    /// cached wall's Paint, indexed by the two fallback variants.
+    fallback_grads: Vec<PolyGrads>,
     spans: Vec<ESpan>,
     /// The index in `spans` of each row's first span, and their count last.
     rows: Vec<u32>,
